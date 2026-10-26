@@ -115,29 +115,16 @@
 /// Common imports to build Freya apps, use it with `use freya::prelude::*;`.
 pub mod prelude {
     pub use freya_core::prelude::*;
-    pub use freya_edit::{
-        Clipboard,
-        ClipboardError,
-    };
+    pub use freya_edit::{Clipboard, ClipboardError};
     #[cfg_attr(feature = "docs", doc(cfg(feature = "winit")))]
     #[cfg(feature = "winit")]
     pub use freya_winit::{
-        WindowDragExt,
-        WinitPlatformExt,
-        WinitPlatformWindowExt,
+        WindowDragExt, WinitPlatformExt, WinitPlatformWindowExt,
         config::{
-            CloseDecision,
-            GpuPreference,
-            GpuResourceCacheLimit,
-            LaunchConfig,
-            RendererPreference,
+            CloseDecision, GpuPreference, GpuResourceCacheLimit, LaunchConfig, RendererPreference,
             WindowConfig,
         },
-        renderer::{
-            LaunchProxy,
-            NativeEvent,
-            RendererContext,
-        },
+        renderer::{LaunchProxy, NativeEvent, RendererContext},
     };
 
     pub use crate::components::*;
@@ -164,12 +151,7 @@ pub mod prelude {
         content::Content,
         direction::Direction,
         gaps::Gaps,
-        geometry::{
-            Area,
-            CursorPoint,
-            Size2D,
-            Size2DFixed,
-        },
+        geometry::{Area, CursorPoint, Size2D, Size2DFixed},
         position::Position,
         size::Size,
         visible_size::VisibleSize,
@@ -211,6 +193,7 @@ pub mod components {
         activable::*,
         activable_context::*,
         attached::*,
+        bottom_sheet::*,
         button::*,
         cache::*,
         card::*,
@@ -224,13 +207,8 @@ pub mod components {
         draggable_canvas::*,
         element_expansions::*,
         floating_tab::*,
-        gallery,
-        get_theme,
-        icons::{
-            arrow::*,
-            tick::*,
-            *,
-        },
+        gallery, get_theme,
+        icons::{arrow::*, tick::*, *},
         image_viewer::*,
         input::*,
         lazy::*,
@@ -253,10 +231,7 @@ pub mod components {
         switch::*,
         table::*,
         theming::{
-            component_themes::{
-                ColorsSheet,
-                Theme,
-            },
+            component_themes::{ColorsSheet, Theme},
             extensions::*,
             hooks::*,
             macros::Preference,
@@ -264,6 +239,7 @@ pub mod components {
         },
         tile::*,
         tooltip::*,
+        touch_edit::*,
         typography::*,
     };
 }
@@ -398,11 +374,7 @@ pub mod code_editor {
 #[cfg(feature = "camera")]
 #[cfg_attr(feature = "docs", doc(cfg(feature = "camera")))]
 pub mod camera {
-    pub use freya_camera::{
-        init,
-        nokhwa,
-        prelude::*,
-    };
+    pub use freya_camera::{init, nokhwa, prelude::*};
 }
 
 /// Reexport `freya-video` when the `video` feature is enabled.

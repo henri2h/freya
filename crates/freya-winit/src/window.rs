@@ -1,86 +1,33 @@
-use std::{
-    borrow::Cow,
-    path::PathBuf,
-    rc::Rc,
-    sync::Arc,
-    task::Waker,
-};
+use std::{borrow::Cow, path::PathBuf, rc::Rc, sync::Arc, task::Waker};
 
 #[cfg(feature = "accessibility")]
 use accesskit_winit::Adapter;
-use freya_components::{
-    cache::AssetCacher,
-    integration::integration,
-};
+use freya_components::{cache::AssetCacher, integration::integration};
 use freya_core::{
     integration::*,
-    prelude::{
-        Color,
-        CursorIcon,
-    },
+    prelude::{Color, CursorIcon},
 };
-use freya_engine::prelude::{
-    FontCollection,
-    FontMgr,
-    Surface as SkiaSurface,
-};
-use futures_util::task::{
-    ArcWake,
-    waker,
-};
-use keyboard_types::{
-    Code,
-    Key,
-};
-use ragnarok::{
-    EventsMeasurerRunner,
-    NodesState,
-};
-use torin::prelude::{
-    CursorPoint,
-    Size2D,
-};
+use freya_engine::prelude::{FontCollection, FontMgr, Surface as SkiaSurface};
+use futures_util::task::{ArcWake, waker};
+use keyboard_types::{Code, Key};
+use ragnarok::{EventsMeasurerRunner, NodesState};
+use torin::prelude::{CursorPoint, Size2D};
 use winit::{
-    dpi::{
-        LogicalPosition,
-        LogicalSize,
-    },
+    dpi::{LogicalPosition, LogicalSize},
     event::ElementState,
-    event_loop::{
-        ActiveEventLoop,
-        EventLoopProxy,
-    },
+    event_loop::{ActiveEventLoop, EventLoopProxy},
     keyboard::ModifiersState,
-    window::{
-        Theme,
-        Window,
-        WindowAttributes,
-        WindowId,
-    },
+    window::{Theme, Window, WindowAttributes, WindowId},
 };
 
+#[cfg(not(target_os = "android"))]
+use crate::integration::is_ime_role;
 use crate::{
     accessibility::AccessibilityTask,
-    config::{
-        OnCloseHook,
-        RendererPreference,
-        WindowConfig,
-    },
-    drivers::{
-        GraphicsContext,
-        GraphicsDriver,
-    },
-    integration::is_ime_role,
-    plugins::{
-        PluginEvent,
-        PluginHandle,
-        PluginsManager,
-    },
-    renderer::{
-        NativeEvent,
-        NativeWindowEvent,
-        NativeWindowEventAction,
-    },
+    config::{OnCloseHook, RendererPreference, WindowConfig},
+    drivers::{GraphicsContext, GraphicsDriver},
+    plugins::{PluginEvent, PluginHandle, PluginsManager},
+    renderer::{NativeEvent, NativeWindowEvent, NativeWindowEventAction},
 };
 
 pub type RenderCallback = Box<dyn FnOnce(&mut SkiaSurface)>;
@@ -156,6 +103,8 @@ impl AppWindow {
         let node_id = self.accessibility.focused_node_id().unwrap();
         let layout_node = self.tree.layout.get(&node_id).unwrap();
         let focused_node = AccessibilityTree::create_node(node_id, layout_node, &self.tree, &title);
+        // On Android `freya-android` shows the keyboard (winit's would on every update).
+        #[cfg(not(target_os = "android"))]
         self.window
             .set_ime_allowed(is_ime_role(focused_node.role()));
         self.platform

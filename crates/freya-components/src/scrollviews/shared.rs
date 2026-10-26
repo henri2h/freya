@@ -1,8 +1,5 @@
 use freya_core::prelude::*;
-use torin::{
-    prelude::Direction,
-    size::Size,
-};
+use torin::{geometry::CursorPoint, prelude::Direction, size::Size};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Axis {
@@ -140,6 +137,147 @@ pub fn get_scroll_position_from_cursor(
     new_position as i32
 }
 
+/// Drags `position` (measured from the start, `0` down to `-range`) by `delta`,
+/// sending whatever goes past an edge into the returned overscroll instead.
+///
+/// Pulling back towards the content first shrinks the overscroll, and only
+/// scrolls again once it is gone.
+#[doc(hidden)]
+pub fn stretch_drag(position: f32, overscroll: f32, delta: f32, range: f32) -> (f32, f32) {
+    let mut movement = -delta;
+
+    if overscroll != 0. {
+        let next = overscroll + movement;
+        if next.signum() == overscroll.signum() {
+            return (position, next);
+        }
+        movement = next;
+    }
+
+    let target = position + movement;
+    if target > 0. {
+        (0., target)
+    } else if target < -range {
+        (-range, target + range)
+    } else {
+        (target, 0.)
+    }
+}
+
+/// Largest stretch an overscroll can reach, as a fraction of the viewport.
+const MAX_STRETCH: f32 = 0.12;
+
+/// Scale and pivot that render `overscroll` as content stretched from the
+/// pulled edge, like Android's stretch overscroll.
+#[doc(hidden)]
+pub fn overscroll_stretch(
+    overscroll: f32,
+    viewport_size: f32,
+    direction: Direction,
+) -> Option<(Scale, TransformOrigin)> {
+    if overscroll == 0. || viewport_size <= 0. {
+        return None;
+    }
+
+    let pull = overscroll.abs() / viewport_size;
+    let stretch = 1. + MAX_STRETCH * (1. - (-2. * pull).exp());
+    let edge = if overscroll > 0. { 0. } else { 1. };
+
+    Some(match direction {
+        Direction::Vertical => (
+            Scale::from((1., stretch)),
+            TransformOrigin::from((0.5, edge)),
+        ),
+        Direction::Horizontal => (
+            Scale::from((stretch, 1.)),
+            TransformOrigin::from((edge, 0.5)),
+        ),
+    })
+}
+
+/// Travel after which a touch drag picks its direction, like Android's touch slop.
+/// Below it taps still reach the children (e.g. hover on buttons).
+const DRAG_SLOP: f64 = 8.0;
+
+/// Decides whether a touch drag that has travelled `distance` from where it
+/// started belongs to the scroll view: `None` while under the slop, then
+/// `Some(true)` when it leans along the scrolled axis, `Some(false)` across it.
+///
+/// Claiming a drag prevents the default action of the capture-phase pointer
+/// move, which cancels the `touchmove` and `touchend` events the children would
+/// otherwise receive (see `EventName::get_cancellable_events`). So the decision
+/// is made once and kept for the whole gesture: a swipe on a list row that
+/// drifts vertically must stay the row's, or the row loses its release and is
+/// left half-swiped.
+#[doc(hidden)]
+pub fn claim_drag(distance: CursorPoint, direction: Direction) -> Option<bool> {
+    let (along, across) = match direction {
+        Direction::Vertical => (distance.y, distance.x),
+        Direction::Horizontal => (distance.x, distance.y),
+    };
+
+    if along.max(across) <= DRAG_SLOP {
+        return None;
+    }
+    Some(along >= across)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claims_drags_along_the_scrolled_axis() {
+        assert_eq!(
+            claim_drag(CursorPoint::new(0., 20.), Direction::Vertical),
+            Some(true)
+        );
+        assert_eq!(
+            claim_drag(CursorPoint::new(20., 0.), Direction::Horizontal),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn leaves_cross_axis_drags_to_the_children() {
+        // A swipe across a vertical list must reach the item under the finger.
+        assert_eq!(
+            claim_drag(CursorPoint::new(20., 4.), Direction::Vertical),
+            Some(false)
+        );
+        assert_eq!(
+            claim_drag(CursorPoint::new(4., 20.), Direction::Horizontal),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn waits_for_the_slop() {
+        // Taps wobble by a few pixels; that must still reach the children.
+        assert_eq!(
+            claim_drag(CursorPoint::new(1., 5.), Direction::Vertical),
+            None
+        );
+    }
+
+    #[test]
+    fn stretches_past_the_edges() {
+        // Pulling down from the top stretches instead of scrolling.
+        assert_eq!(stretch_drag(-10., 0., -30., 500.), (0., 20.));
+        // Pushing up past the end stretches the other way.
+        assert_eq!(stretch_drag(-490., 0., 30., 500.), (-500., -20.));
+        // Inside the content it is a plain scroll.
+        assert_eq!(stretch_drag(-100., 0., 30., 500.), (-130., 0.));
+    }
+
+    #[test]
+    fn pulling_back_shrinks_the_stretch_before_scrolling() {
+        assert_eq!(stretch_drag(0., 20., 5., 500.), (0., 15.));
+        assert_eq!(stretch_drag(0., 20., 30., 500.), (-10., 0.));
+        assert_eq!(stretch_drag(-500., -20., -30., 500.), (-490., 0.));
+    }
+}
+
 pub fn handle_key_event(
     key: &Key,
     (mut x, mut y): (f32, f32),
@@ -195,11 +333,9 @@ pub fn handle_key_event(
 }
 
 #[cfg(test)]
-mod tests {
+mod scrollbar_tests {
     use crate::scrollviews::shared::{
-        SCROLLBAR_MARGIN,
-        get_scroll_position_from_cursor,
-        get_scrollbar_pos_and_size,
+        SCROLLBAR_MARGIN, get_scroll_position_from_cursor, get_scrollbar_pos_and_size,
     };
 
     #[test]

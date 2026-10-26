@@ -1,8 +1,5 @@
 use rustc_hash::FxHashMap;
-use torin::{
-    prelude::*,
-    test_utils::*,
-};
+use torin::{prelude::*, test_utils::*};
 
 #[test]
 pub fn offset_change() {
@@ -475,4 +472,65 @@ pub fn offset() {
         layout.get(&2).unwrap().area,
         Rect::new(Point2D::new(50.0, 100.0), Size2D::new(100.0, 100.0)),
     );
+}
+
+/// Offsets that changed through the translation fast path must also be in the
+/// node's cached inner area: a later relayout rooted at one of its children
+/// starts from it, and would otherwise place the child with the old offset.
+#[test]
+pub fn relayout_from_child_after_offset_translation() {
+    let (mut layout, mut measurer) = test_utils();
+
+    let offset_node = |offset_x: f32| {
+        Node::from_size_and_offset(
+            Size::Pixels(Length::new(400.0)),
+            Size::Pixels(Length::new(400.0)),
+            Length::new(offset_x),
+            Length::new(0.),
+        )
+    };
+    let child = |width: f32| {
+        Node::from_size_and_direction(
+            Size::Pixels(Length::new(width)),
+            Size::Pixels(Length::new(50.0)),
+            Direction::Vertical,
+        )
+    };
+
+    let mut mocked_tree = TestingTree::default();
+    mocked_tree.add(
+        0,
+        None,
+        vec![1],
+        Node::from_size_and_direction(
+            Size::Pixels(Length::new(1000.0)),
+            Size::Pixels(Length::new(1000.0)),
+            Direction::Vertical,
+        ),
+    );
+    mocked_tree.add(1, Some(0), vec![2], offset_node(-48.));
+    mocked_tree.add(2, Some(1), vec![3], child(200.));
+    mocked_tree.add(3, Some(2), vec![], child(100.));
+
+    let root_area = Rect::new(Point2D::new(0.0, 0.0), Size2D::new(1000.0, 1000.0));
+    layout.measure(0, root_area, &mut measurer, &mocked_tree);
+    assert_eq!(
+        layout.get(&2).unwrap().area.origin,
+        Point2D::new(-48.0, 0.0)
+    );
+
+    // The offset animates back to rest through the fast path.
+    mocked_tree.set_node(1, offset_node(0.));
+    layout.invalidate_with_reason(1, DirtyReason::InnerLayout);
+    layout.find_best_root(&mocked_tree);
+    layout.measure(0, root_area, &mut measurer, &mocked_tree);
+    assert_eq!(layout.get(&2).unwrap().area.origin, Point2D::new(0.0, 0.0));
+
+    // Later, only the child changes.
+    mocked_tree.set_node(2, child(300.));
+    layout.invalidate(2);
+    layout.find_best_root(&mocked_tree);
+    layout.measure(0, root_area, &mut measurer, &mocked_tree);
+    assert_eq!(layout.get(&2).unwrap().area.origin, Point2D::new(0.0, 0.0));
+    assert_eq!(layout.get(&3).unwrap().area.origin, Point2D::new(0.0, 0.0));
 }

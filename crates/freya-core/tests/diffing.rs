@@ -1,9 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::atomic::{
-        AtomicI8,
-        Ordering,
-    },
+    sync::atomic::{AtomicI8, Ordering},
 };
 
 use freya::helpers::*;
@@ -11,10 +8,7 @@ use freya_core::{
     integration::*,
     path_element::PathElement,
     prelude::*,
-    runner::{
-        Diff,
-        MutationRemove,
-    },
+    runner::{Diff, MutationRemove},
 };
 use rustc_hash::FxHashMap;
 use torin::size::Size;
@@ -2116,4 +2110,138 @@ fn grandchild_addition_under_parent_shifted_by_removal() {
         vec![(0, vec![]), (2, vec![(1, 0, false)]), (3, vec![])],
         vec![(3, vec![]), (2, vec![(1, 2, false)])],
     ]);
+}
+
+#[test]
+fn component_moving_past_inserted_keyed_children() {
+    #[derive(PartialEq)]
+    struct Row;
+    impl Component for Row {
+        fn render(&self) -> impl IntoElement {
+            label().text("row")
+        }
+    }
+
+    fn app() -> impl IntoElement {
+        let mut after = use_state(|| false);
+        use_hook(move || spawn(async move { after.set(true) }));
+        if after() {
+            rect()
+                .child(rect())
+                .child(rect().key(1).child(Row))
+                .child(rect().key(2).child(Row))
+                .child(rect())
+                .child(Row)
+        } else {
+            rect().child(Row).child(rect()).child(rect())
+        }
+    }
+
+    let mut test = freya_testing::prelude::launch_test(app);
+    test.sync_and_update();
+    test.poll(
+        std::time::Duration::from_millis(5),
+        std::time::Duration::from_millis(30),
+    );
+    test.sync_and_update();
+}
+
+/// Random child lists (plain rects, keyed rects, components): switching from one
+/// to another never panics and shows the children in the new order.
+#[test]
+fn random_child_reorders_keep_the_order() {
+    use std::cell::RefCell;
+
+    #[derive(PartialEq)]
+    struct Named(String);
+    impl Component for Named {
+        fn render(&self) -> impl IntoElement {
+            label().text(self.0.clone())
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum Child {
+        Plain(u32),
+        Keyed(u32),
+        Comp(u32),
+    }
+
+    thread_local! {
+        static LISTS: RefCell<(Vec<Child>, Vec<Child>)> = RefCell::new((vec![], vec![]));
+    }
+
+    fn text(c: &Child) -> String {
+        match c {
+            Child::Plain(i) => format!("p{i}"),
+            Child::Keyed(i) => format!("k{i}"),
+            Child::Comp(i) => format!("c{i}"),
+        }
+    }
+
+    fn build(list: &[Child]) -> Element {
+        rect()
+            .children(list.iter().map(|c| match c {
+                Child::Plain(_) => rect().child(label().text(text(c))).into_element(),
+                Child::Keyed(i) => rect().key(*i).child(Named(text(c))).into_element(),
+                Child::Comp(_) => Named(text(c)).into_element(),
+            }))
+            .into_element()
+    }
+
+    fn app() -> impl IntoElement {
+        let mut switched = use_state(|| false);
+        use_hook(move || spawn(async move { switched.set(true) }));
+        let lists = LISTS.with(|l| l.borrow().clone());
+        build(if switched() { &lists.1 } else { &lists.0 })
+    }
+
+    // Small deterministic generator: no extra dependency.
+    let mut seed: u64 = 0x2545F4914F6CDD1D;
+    let mut next = move |n: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as u32
+    };
+    for _ in 0..120 {
+        let mut make = |keys: &mut Vec<u32>| {
+            let len = next(7);
+            (0..len)
+                .map(|i| match next(3) {
+                    0 => Child::Plain(i),
+                    1 => {
+                        // Unique keys among siblings.
+                        let k = loop {
+                            let k = next(6) + 1;
+                            if !keys.contains(&k) {
+                                break k;
+                            }
+                            if keys.len() >= 6 {
+                                break 100 + i;
+                            }
+                        };
+                        keys.push(k);
+                        Child::Keyed(k)
+                    }
+                    _ => Child::Comp(i),
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = make(&mut vec![]);
+        let after = make(&mut vec![]);
+        LISTS.with(|l| *l.borrow_mut() = (before.clone(), after.clone()));
+
+        let mut test = freya_testing::prelude::launch_test(app);
+        test.sync_and_update();
+        test.poll(
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(4),
+        );
+        test.sync_and_update();
+        let shown =
+            test.find_many(|_, element| Label::try_downcast(element).map(|l| l.text.to_string()));
+        let expected = after.iter().map(text).collect::<Vec<_>>();
+        assert_eq!(shown, expected, "{before:?} -> {after:?}");
+    }
 }

@@ -1,8 +1,5 @@
 use std::{
-    any::{
-        Any,
-        TypeId,
-    },
+    any::{Any, TypeId},
     cell::RefCell,
     cmp::Ordering,
     collections::VecDeque,
@@ -11,44 +8,24 @@ use std::{
     sync::atomic::AtomicU64,
 };
 
-use futures_lite::{
-    FutureExt,
-    StreamExt,
-};
+use futures_lite::{FutureExt, StreamExt};
 use itertools::Itertools;
 use pathgraph::PathGraph;
-use rustc_hash::{
-    FxHashMap,
-    FxHashSet,
-};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     current_context::CurrentContext,
     diff_key::DiffKey,
-    element::{
-        Element,
-        ElementExt,
-        EventHandlerType,
-    },
+    element::{Element, ElementExt, EventHandlerType},
     events::{
-        data::{
-            Event,
-            EventType,
-        },
+        data::{Event, EventType},
         name::EventName,
     },
     node_id::NodeId,
     path_element::PathElement,
-    prelude::{
-        Task,
-        TaskId,
-    },
+    prelude::{Task, TaskId},
     reactive_context::ReactiveContext,
-    scope::{
-        PathNode,
-        Scope,
-        ScopeStorage,
-    },
+    scope::{PathNode, Scope, ScopeStorage},
     scope_id::ScopeId,
     tree::DiffModifies,
 };
@@ -794,8 +771,8 @@ impl Runner {
                     .borrow()
                     .nodes
                     .get(path)
-                    .and_then(|path_node| path_node.scope_id)
-                    .unwrap();
+                    .and_then(|path_node| path_node.scope_id);
+                let assigned_scope_id = assigned_scope_id.unwrap();
 
                 let parent_node_id = if path.as_ref() == [0] {
                     scope.borrow().parent_node_id_in_parent
@@ -1327,30 +1304,56 @@ impl Runner {
             parents_to_resync_scopes.insert(parent.clone());
 
             let (parent_node_id, paths) = moved_nodes.get_mut(&parent).unwrap();
+            let moved_here = paths.values().cloned().collect::<Vec<_>>();
+            let children = |scope: &Rc<RefCell<Scope>>| {
+                let mut list = Vec::new();
+                scope
+                    .borrow()
+                    .nodes
+                    .traverse_1_level(&parent, |_, node| list.push(node.clone()));
+                list
+            };
+            let before = children(scope);
 
-            for (from, to) in movements.into_iter().sorted_by_key(|e| e.1) {
+            // Take every moved child out, then put each back at its target in
+            // ascending order: the others keep their relative order, so each lands
+            // exactly in its slot. (Moving them one at a time, while other moved
+            // children still sat in their old slots, misplaced them.)
+            let mut taken = Vec::with_capacity(movements.len());
+            for (from, to) in movements {
                 let path_node = paths.remove(&from).unwrap();
-
-                let PathNode { node_id, scope_id } = path_node;
-
-                // Search for this moved node current position
                 let from_path = scope
                     .borrow()
                     .nodes
                     .find_child_path(&parent, |v| v == Some(&path_node))
                     .unwrap();
-
+                let path_entry = scope.borrow_mut().nodes.remove(&from_path).unwrap();
+                taken.push((to, path_entry));
+            }
+            taken.sort_by_key(|(to, _)| *to);
+            for (to, path_entry) in taken {
                 let mut to_path = parent.to_vec();
                 to_path.push(to);
+                scope.borrow_mut().nodes.insert_entry(&to_path, path_entry);
+            }
+            let after = children(scope);
 
-                if from_path == to_path {
+            // The tree only needs to move the children outside the longest run
+            // already in the right relative order (it applies moves the same way).
+            let final_index = |node: &PathNode| after.iter().position(|n| n == node).unwrap();
+            let sequence = before.iter().map(final_index).collect::<Vec<_>>();
+            // Added and unchanged children are never moves: they must be kept.
+            let required = before
+                .iter()
+                .map(|node| !moved_here.contains(node))
+                .collect::<Vec<_>>();
+            let kept = longest_increasing(&sequence, &required);
+            for (i, node) in before.iter().enumerate() {
+                if kept.contains(&i) {
                     continue;
                 }
-
-                // Remove the node from the old position and add it to the new one
-                let path_entry = scope.borrow_mut().nodes.remove(&from_path).unwrap();
-                scope.borrow_mut().nodes.insert_entry(&to_path, path_entry);
-
+                let to = sequence[i] as u32;
+                let PathNode { node_id, scope_id } = *node;
                 if let Some(scope_id) = scope_id {
                     let scope_root_node_id = self.find_scope_root_node_id(scope_id);
                     let scope_rc = self.scopes.get(&scope_id).cloned().unwrap();
@@ -1471,6 +1474,36 @@ pub struct Diff {
 /// segment, whether that position was the destination of a movement in `moved`. If so,
 /// the original (`from`) index is substituted so the result can be used to look up nodes
 /// in the pre-diff nodes tree.
+/// Indices of a heaviest strictly increasing subsequence of `values`, where
+/// `required` elements outweigh all others together (they must already be in
+/// increasing order); on ties the earliest elements are kept.
+fn longest_increasing(values: &[usize], required: &[bool]) -> FxHashSet<usize> {
+    let n = values.len();
+    let weight = |i: usize| if required[i] { n + 1 } else { 1 };
+    let mut len = (0..n).map(weight).collect::<Vec<_>>();
+    let mut prev = vec![usize::MAX; n];
+    for i in 0..n {
+        for j in 0..i {
+            if values[j] < values[i] && len[j] + weight(i) > len[i] {
+                len[i] = len[j] + weight(i);
+                prev[i] = j;
+            }
+        }
+    }
+    let mut kept = FxHashSet::default();
+    let Some(mut i) = (0..n).max_by_key(|&i| (len[i], std::cmp::Reverse(i))) else {
+        return kept;
+    };
+    loop {
+        kept.insert(i);
+        if prev[i] == usize::MAX {
+            break;
+        }
+        i = prev[i];
+    }
+    kept
+}
+
 fn resolve_old_path(new_path: &[u32], moved: &FxHashMap<Box<[u32]>, Vec<(u32, u32)>>) -> Vec<u32> {
     let mut old_path = Vec::with_capacity(new_path.len());
     for i in 0..new_path.len() {

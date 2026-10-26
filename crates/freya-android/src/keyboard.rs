@@ -1,9 +1,4 @@
-use jni::{
-    JValue,
-    jni_sig,
-    jni_str,
-    objects::JObject,
-};
+use jni::{JValue, jni_sig, jni_str, objects::JObject};
 use winit::platform::android::activity::AndroidApp;
 
 /// Show the Android soft keyboard.
@@ -31,20 +26,32 @@ pub fn show_keyboard(app: &AndroidApp) -> Result<(), jni::errors::Error> {
             )?
             .l()?;
 
-        let decor_view = env
+        // The focused view: the keyboard only shows for the view it serves.
+        let focused_view = env
             .call_method(
+                &window,
+                jni_str!("getCurrentFocus"),
+                jni_sig!("()Landroid/view/View;"),
+                &[],
+            )?
+            .l()?;
+        let view = if focused_view.is_null() {
+            env.call_method(
                 &window,
                 jni_str!("getDecorView"),
                 jni_sig!("()Landroid/view/View;"),
                 &[],
             )?
-            .l()?;
+            .l()?
+        } else {
+            focused_view
+        };
 
         env.call_method(
             &imm,
             jni_str!("showSoftInput"),
             jni_sig!("(Landroid/view/View;I)Z"),
-            &[JValue::Object(&decor_view), JValue::Int(0)],
+            &[JValue::Object(&view), JValue::Int(0)],
         )?;
 
         Ok(())

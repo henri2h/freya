@@ -1,86 +1,36 @@
-use std::{
-    borrow::Cow,
-    fmt,
-    rc::Rc,
-};
+use std::{borrow::Cow, fmt, rc::Rc};
 
 #[cfg(feature = "accessibility")]
 use accesskit_winit::WindowEvent as AccessibilityWindowEvent;
 use freya_components::cache::AssetCacher;
-use freya_core::{
-    integration::*,
-    metrics::Metrics,
-    prelude::GlobalTasks,
-};
+use freya_core::{integration::*, metrics::Metrics, prelude::GlobalTasks};
 use freya_engine::prelude::{
-    FontCollection,
-    FontMgr,
-    SkData,
-    TypefaceFontProvider,
-    register_font_typeface,
+    FontCollection, FontMgr, SkData, TypefaceFontProvider, register_font_typeface,
 };
-use futures_util::{
-    FutureExt as _,
-    StreamExt,
-    select,
-};
+use futures_util::{FutureExt as _, StreamExt, select};
 use ragnarok::EventsExecutorRunner;
 use rustc_hash::FxHashMap;
-use torin::prelude::{
-    CursorPoint,
-    Size2D,
-};
+use torin::prelude::{CursorPoint, Size2D};
 #[cfg(all(feature = "tray", not(target_os = "linux")))]
 use tray_icon::TrayIcon;
 #[cfg(feature = "accessibility")]
-use winit::dpi::{
-    LogicalPosition,
-    LogicalSize,
-};
+use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::{
     application::ApplicationHandler,
-    event::{
-        ElementState,
-        Ime,
-        MouseScrollDelta,
-        Touch,
-        TouchPhase,
-        WindowEvent,
-    },
-    event_loop::{
-        ActiveEventLoop,
-        EventLoopProxy,
-    },
-    window::{
-        Theme,
-        WindowId,
-    },
+    event::{ElementState, Ime, MouseScrollDelta, Touch, TouchPhase, WindowEvent},
+    event_loop::{ActiveEventLoop, EventLoopProxy},
+    window::{Theme, WindowId},
 };
 
-#[cfg(feature = "accessibility")]
+#[cfg(all(feature = "accessibility", not(target_os = "android")))]
 use crate::integration::is_ime_role;
 use crate::{
     accessibility::AccessibilityTask,
-    config::{
-        CloseDecision,
-        WindowConfig,
-    },
-    drivers::{
-        GraphicsContext,
-        GraphicsDriver,
-    },
-    plugins::{
-        PluginEvent,
-        PluginHandle,
-        PluginsManager,
-    },
+    config::{CloseDecision, WindowConfig},
+    drivers::{GraphicsContext, GraphicsDriver},
+    plugins::{PluginEvent, PluginHandle, PluginsManager},
     window::AppWindow,
-    winit_mappings::{
-        self,
-        map_winit_mouse_button,
-        map_winit_touch_force,
-        map_winit_touch_phase,
-    },
+    winit_mappings::{self, map_winit_mouse_button, map_winit_touch_force, map_winit_touch_phase},
 };
 
 pub struct WinitRenderer {
@@ -478,7 +428,9 @@ impl ApplicationHandler<NativeEvent> for WinitRenderer {
             }
             NativeEvent::Generic(NativeGenericEvent::User(event)) => match event {
                 GlobalUserEvent::OpenUrl(url) => {
-                    if let Err(error) = open::that(&url) {
+                    if let Some(UrlOpener(open)) = self.global_contexts.try_get_context() {
+                        open(&url);
+                    } else if let Err(error) = open::that(&url) {
                         tracing::error!(%error, %url, "Failed to open URL");
                     }
                 }
@@ -994,6 +946,7 @@ impl ApplicationHandler<NativeEvent> for WinitRenderer {
                                     &app.tree,
                                     &title,
                                 );
+                                #[cfg(not(target_os = "android"))]
                                 app.window.set_ime_allowed(is_ime_role(focused_node.role()));
                                 app.platform
                                     .focused_accessibility_node

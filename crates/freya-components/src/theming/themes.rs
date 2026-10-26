@@ -3,10 +3,7 @@ use std::time::Duration;
 use freya_core::prelude::*;
 #[cfg(feature = "titlebar")]
 use torin::prelude::Length;
-use torin::{
-    gaps::Gaps,
-    size::Size,
-};
+use torin::{gaps::Gaps, size::Size};
 
 #[cfg(feature = "router")]
 use crate::link::LinkThemePreference;
@@ -14,57 +11,35 @@ use crate::link::LinkThemePreference;
 use crate::titlebar::TitlebarButtonThemePreference;
 use crate::{
     accordion::AccordionThemePreference,
-    button::{
-        ButtonColorsThemePreference,
-        ButtonLayoutThemePreference,
-    },
-    card::{
-        CardColorsThemePreference,
-        CardLayoutThemePreference,
-    },
+    bottom_sheet::BottomSheetThemePreference,
+    button::{ButtonColorsThemePreference, ButtonLayoutThemePreference},
+    card::{CardColorsThemePreference, CardLayoutThemePreference},
     checkbox::CheckboxThemePreference,
     chip::ChipThemePreference,
     color_picker::ColorPickerThemePreference,
     floating_tab::FloatingTabThemePreference,
     icons::IconThemePreference,
-    input::{
-        InputColorsThemePreference,
-        InputLayoutThemePreference,
-    },
+    input::{InputColorsThemePreference, InputLayoutThemePreference},
     loader::CircularLoaderThemePreference,
-    menu::{
-        MenuContainerThemePreference,
-        MenuItemThemePreference,
-    },
+    menu::{MenuContainerThemePreference, MenuItemThemePreference},
     popup::PopupThemePreference,
     progressbar::ProgressBarThemePreference,
     radio_item::RadioItemThemePreference,
     resizable_container::ResizableHandleThemePreference,
     scrollviews::ScrollBarThemePreference,
-    segmented_button::{
-        ButtonSegmentThemePreference,
-        SegmentedButtonThemePreference,
-    },
+    segmented_button::{ButtonSegmentThemePreference, SegmentedButtonThemePreference},
     select::SelectThemePreference,
     sidebar::SideBarItemThemePreference,
-    skeleton::{
-        SkeletonAnimation,
-        SkeletonThemePreference,
-    },
+    skeleton::{SkeletonAnimation, SkeletonThemePreference},
     slider::SliderThemePreference,
-    switch::{
-        SwitchColorsThemePreference,
-        SwitchLayoutThemePreference,
-    },
+    switch::{SwitchColorsThemePreference, SwitchLayoutThemePreference},
     table::TableThemePreference,
     theming::{
-        component_themes::{
-            ColorsSheet,
-            Theme,
-        },
+        component_themes::{ColorsSheet, Theme},
         macros::Preference,
     },
     tooltip::TooltipThemePreference,
+    touch_edit::EditMenuThemePreference,
     typography::TypographyThemePreference,
 };
 
@@ -509,6 +484,26 @@ fn register_base_component_themes(theme: &mut Theme) {
             max_height: Preference::Specific(Size::window_percent(90.)),
             padding: Preference::Specific(Gaps::new_all(8.)),
             spacing: Preference::Specific(4.),
+        },
+    );
+    theme.set(
+        "edit_menu",
+        EditMenuThemePreference {
+            background: Preference::Reference("surface_secondary"),
+            color: Preference::Reference("text_primary"),
+            shadow: Preference::Reference("shadow"),
+        },
+    );
+    theme.set(
+        "bottom_sheet",
+        BottomSheetThemePreference {
+            background: Preference::Reference("background"),
+            color: Preference::Reference("text_primary"),
+            backdrop: Preference::Reference("overlay"),
+            handle_color: Preference::Reference("border"),
+            shadow: Preference::Reference("shadow"),
+            corner_radius: Preference::Specific(CornerRadius::new(16., 16., 0., 0.)),
+            padding: Preference::Specific(Gaps::new(8., 0., 24., 0.)),
         },
     );
     theme.set(

@@ -1,38 +1,18 @@
-use std::{
-    borrow::Cow,
-    mem,
-};
+use std::{borrow::Cow, mem};
 
 #[cfg(feature = "remote-asset")]
 use freya_components::Url;
 #[cfg(feature = "remote-asset")]
 use freya_components::image_viewer::ImageViewer;
 #[cfg(feature = "router")]
-use freya_components::link::{
-    Link,
-    LinkTooltip,
-};
+use freya_components::link::{Link, LinkTooltip};
 use freya_components::{
-    define_theme,
-    get_theme_or_default,
-    table::{
-        Table,
-        TableRow,
-    },
+    define_theme, get_theme_or_default,
+    table::{Table, TableRow},
     theming::macros::Preference,
 };
-use freya_core::{
-    elements::rect::Rect,
-    prelude::*,
-};
-use pulldown_cmark::{
-    Event,
-    HeadingLevel,
-    Options,
-    Parser,
-    Tag,
-    TagEnd,
-};
+use freya_core::{elements::rect::Rect, prelude::*};
+use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use torin::prelude::*;
 
 #[cfg(feature = "code-editor")]
@@ -628,6 +608,36 @@ fn styled_span(span: &TextSpan, text_color: Color, code_color: Color) -> Span<'s
     }
 }
 
+/// A link's text: in `link_color` and underlined (which tells it apart when
+/// that colour is the text's own).
+#[cfg(feature = "router")]
+fn render_link_content(
+    content: &[Inline],
+    base_font_size: f32,
+    link_color: Color,
+    code_color: Color,
+    inline_element: Option<&Callback<String, Option<Element>>>,
+) -> Paragraph {
+    let mut result = paragraph().font_size(base_font_size);
+    for item in content {
+        result = match item {
+            Inline::Span(span) => result.span(
+                styled_span(span, link_color, code_color)
+                    .text_decoration(TextDecoration::Underline),
+            ),
+            other => result.child(render_content(
+                std::slice::from_ref(other),
+                base_font_size,
+                link_color,
+                link_color,
+                code_color,
+                inline_element,
+            )),
+        };
+    }
+    result
+}
+
 /// Render text spans as a paragraph element.
 fn render_spans(
     spans: &[TextSpan],
@@ -753,23 +763,23 @@ fn render_content(
                 {
                     tooltip = LinkTooltip::Custom(title.clone());
                 }
-                result.child(
-                    Link::new(url.clone())
-                        .tooltip(tooltip)
-                        .child(render_content(
-                            content,
-                            base_font_size,
-                            link_color,
-                            link_color,
-                            code_color,
-                            inline_element,
-                        )),
-                )
+                result.child(Link::new(url.clone()).tooltip(tooltip).child(
+                    render_link_content(
+                        content,
+                        base_font_size,
+                        link_color,
+                        code_color,
+                        inline_element,
+                    ),
+                ))
             }
             #[cfg(not(feature = "router"))]
             Inline::Link { content, .. } => {
                 content.iter().fold(result, |paragraph, item| match item {
-                    Inline::Span(span) => paragraph.span(styled_span(span, link_color, code_color)),
+                    Inline::Span(span) => paragraph.span(
+                        styled_span(span, link_color, code_color)
+                            .text_decoration(TextDecoration::Underline),
+                    ),
                     Inline::Image { url, alt } => {
                         paragraph.child(render_image(url, alt, text_color))
                     }
@@ -905,10 +915,9 @@ impl Component for MarkdownViewer {
 
                     Link::new(url)
                         .tooltip(tooltip)
-                        .child(render_content(
+                        .child(render_link_content(
                             &content,
                             paragraph_size,
-                            color_link,
                             color_link,
                             color_code,
                             self.inline_element.as_ref(),

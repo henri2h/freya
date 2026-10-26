@@ -1,36 +1,20 @@
-use std::{
-    ops::Range,
-    time::Duration,
-};
+use std::{ops::Range, time::Duration};
 
 use freya_core::prelude::*;
 use freya_sdk::timeout::use_timeout;
 use torin::{
-    geometry::{
-        CursorPoint,
-        Point2D,
-        Size2D,
-    },
+    geometry::{CursorPoint, Point2D, Size2D},
     node::Node,
     prelude::Direction,
     size::Size,
 };
 
 use crate::scrollviews::{
-    ScrollBar,
-    ScrollBarContext,
-    ScrollBarThumbEvents,
-    ScrollConfig,
-    ScrollController,
+    ScrollBar, ScrollBarContext, ScrollBarThumbEvents, ScrollConfig, ScrollController,
     shared::{
-        Axis,
-        get_container_sizes,
-        get_corrected_scroll_position,
-        get_scroll_position_from_cursor,
-        get_scroll_position_from_wheel,
-        get_scrollbar_pos_and_size,
-        handle_key_event,
-        is_scrollbar_visible,
+        Axis, claim_drag, get_container_sizes, get_corrected_scroll_position,
+        get_scroll_position_from_cursor, get_scroll_position_from_wheel,
+        get_scrollbar_pos_and_size, handle_key_event, is_scrollbar_visible, overscroll_stretch,
     },
     use_scroll_controller,
 };
@@ -195,6 +179,7 @@ pub struct VirtualScrollView<D, B: Fn(VirtualItem, &D) -> Element> {
     builder_data: D,
     item_size: ItemSize,
     length: usize,
+    leading_space: f32,
     layout: LayoutData,
     show_scrollbar: bool,
     auto_hide_scrollbars: bool,
@@ -226,6 +211,7 @@ impl<D: PartialEq, B: Fn(VirtualItem, &D) -> Element> PartialEq for VirtualScrol
         self.builder_data == other.builder_data
             && self.item_size == other.item_size
             && self.length == other.length
+            && self.leading_space == other.leading_space
             && self.layout == other.layout
             && self.show_scrollbar == other.show_scrollbar
             && self.auto_hide_scrollbars == other.auto_hide_scrollbars
@@ -243,6 +229,7 @@ impl<B: Fn(VirtualItem, &()) -> Element> VirtualScrollView<(), B> {
             builder,
             builder_data: (),
             item_size: ItemSize::default(),
+            leading_space: 0.,
             length: 0,
             layout: {
                 let mut l = LayoutData::default();
@@ -268,6 +255,7 @@ impl<B: Fn(VirtualItem, &()) -> Element> VirtualScrollView<(), B> {
             builder,
             builder_data: (),
             item_size: ItemSize::default(),
+            leading_space: 0.,
             length: 0,
             layout: {
                 let mut l = LayoutData::default();
@@ -317,6 +305,7 @@ impl<D, B: Fn(VirtualItem, &D) -> Element> VirtualScrollView<D, B> {
             builder,
             builder_data,
             item_size: ItemSize::default(),
+            leading_space: 0.,
             length: 0,
             layout: Node {
                 width: Size::fill(),
@@ -346,6 +335,7 @@ impl<D, B: Fn(VirtualItem, &D) -> Element> VirtualScrollView<D, B> {
             builder,
             builder_data,
             item_size: ItemSize::default(),
+            leading_space: 0.,
             length: 0,
 
             layout: Node {
@@ -397,6 +387,13 @@ impl<D, B: Fn(VirtualItem, &D) -> Element> VirtualScrollView<D, B> {
     /// resolves the size of each item by its index.
     pub fn item_size(mut self, item_size: impl Into<ItemSize>) -> Self {
         self.item_size = item_size.into();
+        self
+    }
+
+    /// Empty space before the first item, along the scroll axis. Scrolls with
+    /// the items, e.g. to leave room for a header overlaid on top of the list.
+    pub fn leading_space(mut self, leading_space: f32) -> Self {
+        self.leading_space = leading_space;
         self
     }
 
@@ -478,6 +475,8 @@ impl<D: PartialEq + 'static, B: Fn(VirtualItem, &D) -> Element + 'static> Compon
             .unwrap_or_else(|| use_scroll_controller(ScrollConfig::default));
         let mut dragging_content = use_state::<Option<CursorPoint>>(|| None);
         let mut drag_origin = use_state::<Option<CursorPoint>>(|| None);
+        // The touch landed on a running fling: it stops it, and isn't a tap.
+        let mut caught_fling = use_state(|| false);
         let (scrolled_x, scrolled_y) = scroll_controller.into();
         let layout = &self.layout.layout;
         let direction = layout.direction;
@@ -489,12 +488,16 @@ impl<D: PartialEq + 'static, B: Fn(VirtualItem, &D) -> Element + 'static> Compon
         let (inner_width, inner_height) = match direction {
             Direction::Vertical => (
                 size.read().inner_sizes.width,
-                self.item_size
-                    .total_size(viewport_height, scrolled_y as f32, self.length),
+                self.leading_space
+                    + self
+                        .item_size
+                        .total_size(viewport_height, scrolled_y as f32, self.length),
             ),
             Direction::Horizontal => (
-                self.item_size
-                    .total_size(viewport_width, scrolled_x as f32, self.length),
+                self.leading_space
+                    + self
+                        .item_size
+                        .total_size(viewport_width, scrolled_x as f32, self.length),
                 size.read().inner_sizes.height,
             ),
         };
@@ -544,6 +547,14 @@ impl<D: PartialEq + 'static, B: Fn(VirtualItem, &D) -> Element + 'static> Compon
                 clicking_scrollbar.set(None);
             }
 
+            if matches!(e.data(), PointerEventData::Touch(_)) {
+                scroll_controller.end_touch();
+            }
+            if *caught_fling.peek() {
+                caught_fling.set(false);
+                e.prevent_default();
+            }
+
             if drag_scrolling && (dragging_content().is_some() || drag_origin().is_some()) {
                 if dragging_content().is_some() {
                     let content = Size2D::new(inner_width, inner_height);
@@ -552,6 +563,12 @@ impl<D: PartialEq + 'static, B: Fn(VirtualItem, &D) -> Element + 'static> Compon
                         content,
                         size.read().area.size,
                     );
+                    // The press that ends a drag is the end of a scroll, not a
+                    // tap: without this it still reaches whatever is under the
+                    // finger, so scrolling a list activates whichever item you
+                    // happened to lift off. Only when a drag actually started —
+                    // a press that never moved must stay a tap.
+                    e.prevent_default();
                 }
                 dragging_content.set(None);
                 drag_origin.set(None);
@@ -616,9 +633,7 @@ impl<D: PartialEq + 'static, B: Fn(VirtualItem, &D) -> Element + 'static> Compon
                     let coords = e.global_location();
                     let delta = prev - coords;
 
-                    scroll_controller.drag(delta.to_f32());
-                    scroll_controller.scroll_to_y((rendered_position.y - delta.y as f32) as i32);
-                    scroll_controller.scroll_to_x((rendered_position.x - delta.x as f32) as i32);
+                    scroll_controller.drag_content(rendered_position, delta.to_f32(), direction);
 
                     dragging_content.set(Some(coords));
                     e.prevent_default();
@@ -629,23 +644,24 @@ impl<D: PartialEq + 'static, B: Fn(VirtualItem, &D) -> Element + 'static> Compon
                     let coords = e.global_location();
                     let distance = (origin - coords).abs();
 
-                    // Small threshold so taps can reach children (e.g. hover on buttons)
-                    // without being immediately consumed by drag scrolling.
-                    const DRAG_THRESHOLD: f64 = 2.0;
+                    match claim_drag(distance.to_point(), direction) {
+                        Some(true) => {
+                            let delta = origin - coords;
 
-                    if distance.x > DRAG_THRESHOLD || distance.y > DRAG_THRESHOLD {
-                        let delta = origin - coords;
+                            scroll_controller.drag_content(
+                                rendered_position,
+                                delta.to_f32(),
+                                direction,
+                            );
 
-                        scroll_controller.drag(delta.to_f32());
-                        scroll_controller
-                            .scroll_to_y((rendered_position.y - delta.y as f32) as i32);
-                        scroll_controller
-                            .scroll_to_x((rendered_position.x - delta.x as f32) as i32);
-
-                        dragging_content.set(Some(coords));
-                        e.prevent_default();
-                        timeout.reset();
-                        a11y_id.request_focus();
+                            dragging_content.set(Some(coords));
+                            e.prevent_default();
+                            timeout.reset();
+                            a11y_id.request_focus();
+                        }
+                        // Leaves the rest of the gesture to the children.
+                        Some(false) => drag_origin.set(None),
+                        None => {}
                     }
                     return;
                 }
@@ -740,9 +756,15 @@ impl<D: PartialEq + 'static, B: Fn(VirtualItem, &D) -> Element + 'static> Compon
             (viewport_width, rendered_position.x)
         };
 
-        let (render_range, item_offset) =
-            self.item_size
-                .visible_range(viewport_size, scroll_position, self.length);
+        // Items start after the leading space: look them up as if scrolled
+        // that much less, then push them down by whatever of it is still shown.
+        let leading_space = self.leading_space;
+        let (render_range, item_offset) = self.item_size.visible_range(
+            viewport_size,
+            scroll_position + leading_space,
+            self.length,
+        );
+        let item_offset = item_offset + (scroll_position + leading_space).max(0.);
 
         let children = render_range
             .map(|i| {
@@ -761,10 +783,21 @@ impl<D: PartialEq + 'static, B: Fn(VirtualItem, &D) -> Element + 'static> Compon
 
         let on_pointer_down = move |e: Event<PointerEventData>| {
             if drag_scrolling && matches!(e.data(), PointerEventData::Touch(_)) {
+                caught_fling.set(scroll_controller.is_animating());
                 scroll_controller.begin_drag();
                 drag_origin.set(Some(e.global_location()));
             }
         };
+
+        let overscroll = *scroll_controller.overscroll.read();
+        let stretch = overscroll_stretch(
+            overscroll,
+            match direction {
+                Direction::Vertical => size.read().area.height(),
+                Direction::Horizontal => size.read().area.width(),
+            },
+            direction,
+        );
 
         rect()
             .width(layout.width.clone())
@@ -781,6 +814,10 @@ impl<D: PartialEq + 'static, B: Fn(VirtualItem, &D) -> Element + 'static> Compon
                 node.set_scroll_y(rendered_position.y as f64)
             })
             .scrollable(true)
+            .map(
+                stretch.is_some().then_some(Overflow::Clip),
+                |el, overflow| el.overflow(overflow),
+            )
             .on_wheel(on_wheel)
             .on_capture_global_pointer_up(on_capture_global_pointer_up)
             .on_mouse_move(on_mouse_move)
@@ -794,6 +831,9 @@ impl<D: PartialEq + 'static, B: Fn(VirtualItem, &D) -> Element + 'static> Compon
                     .width(container_width)
                     .height(container_height)
                     .horizontal()
+                    .map(stretch, |el, (scale, origin)| {
+                        el.scale(scale).transform_origin(origin)
+                    })
                     .child(
                         rect()
                             .direction(direction)
@@ -805,24 +845,27 @@ impl<D: PartialEq + 'static, B: Fn(VirtualItem, &D) -> Element + 'static> Compon
                             .on_sized({
                                 let item_size = self.item_size.clone();
                                 let length = self.length;
+                                let leading_space = self.leading_space;
                                 let on_sized = self.on_sized.clone();
                                 move |e: Event<SizedEventData>| {
                                     size.set_if_modified(e.clone());
                                     let content_size = match direction {
                                         Direction::Vertical => Size2D::new(
                                             e.inner_sizes.width,
-                                            item_size.total_size(
-                                                e.area.height(),
-                                                scrolled_y as f32,
-                                                length,
-                                            ),
+                                            leading_space
+                                                + item_size.total_size(
+                                                    e.area.height(),
+                                                    scrolled_y as f32,
+                                                    length,
+                                                ),
                                         ),
                                         Direction::Horizontal => Size2D::new(
-                                            item_size.total_size(
-                                                e.area.width(),
-                                                scrolled_x as f32,
-                                                length,
-                                            ),
+                                            leading_space
+                                                + item_size.total_size(
+                                                    e.area.width(),
+                                                    scrolled_x as f32,
+                                                    length,
+                                                ),
                                             e.inner_sizes.height,
                                         ),
                                     };

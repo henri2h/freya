@@ -1,43 +1,26 @@
 use std::{
     borrow::Cow,
-    cell::{
-        Ref,
-        RefCell,
-    },
+    cell::{Ref, RefCell},
     rc::Rc,
 };
 
 use freya_core::{
-    elements::paragraph::{
-        ParagraphCursorExt,
-        ParagraphHolderInner,
-    },
+    elements::paragraph::{ParagraphCursorExt, ParagraphHolderInner},
     prelude::*,
 };
 use freya_edit::*;
 use torin::{
     gaps::Gaps,
-    prelude::{
-        Alignment,
-        Area,
-        Content,
-        Direction,
-        Point2D,
-        Vector2D,
-    },
+    prelude::{Alignment, Area, Content, Direction, Point2D, Position, Vector2D},
     size::Size,
 };
 use tracing::warn;
 
 use crate::{
     cursor_blink::use_cursor_blink,
-    define_theme,
-    get_theme,
-    scrollviews::{
-        ScrollConfig,
-        ScrollView,
-        use_scroll_controller,
-    },
+    define_theme, get_theme,
+    scrollviews::{ScrollConfig, ScrollView, use_scroll_controller},
+    touch_edit::{EditAction, EditMenu, use_touch_edit},
 };
 
 define_theme! {
@@ -361,6 +344,10 @@ impl Component for Input {
         );
         let mut is_dragging = use_state(|| false);
         let mut value = self.value.clone();
+        // Touch editing: long press, edit menu (cut / copy / paste / select all).
+        let touch = use_touch_edit();
+        // A press on the edit menu: not a press outside, which unfocuses.
+        let mut menu_pressed = use_state(|| false);
 
         let theme_colors = match self.style_variant {
             InputStyleVariant::Normal => {
@@ -496,6 +483,44 @@ impl Component for Input {
                 }
             })
         });
+        // A key (typed, or an edit menu action) applied to the text, validated.
+        let on_validate_change = on_validate;
+        let mut change = move |key: &Key, modifiers: Modifiers| {
+            movement_timeout.reset();
+            let previous_history_version = editable.editor().peek().editor_history().version;
+            editable.process_event(EditableEvent::KeyDown {
+                key,
+                modifiers,
+                editor_line: Some(EditorLine::SingleParagraph),
+                holder: Some(&holder.read()),
+            });
+            let text = editable.editor().read().committed_text();
+
+            let apply_change = match &on_validate_change {
+                Some(on_validate) => {
+                    let mut editor = editable.editor_mut().write();
+                    let validator = InputValidator::new(text.clone());
+                    on_validate.call(validator.clone());
+                    if !validator.is_valid() {
+                        if let Some(selection) = editor.undo() {
+                            *editor.selection_mut() = selection;
+                        }
+                        editor.editor_history_mut().clear_redos();
+                    }
+                    validator.is_valid()
+                }
+                None => true,
+            };
+
+            if apply_change {
+                *value.write() = text;
+            }
+            if editable.editor().peek().editor_history().version == previous_history_version {
+                follow_cursor();
+            }
+        };
+        let mut change_on_action = change.clone();
+
         let on_key_down = move |e: Event<KeyboardEventData>| {
             let key = e.key.clone();
             let modifiers = e.modifiers;
@@ -518,40 +543,8 @@ impl Component for Input {
                 }
                 // On change
                 _ => {
-                    movement_timeout.reset();
-                    let previous_history_version =
-                        editable.editor().peek().editor_history().version;
-                    editable.process_event(EditableEvent::KeyDown {
-                        key: &key,
-                        modifiers,
-                        editor_line: Some(EditorLine::SingleParagraph),
-                        holder: Some(&holder.read()),
-                    });
-                    let text = editable.editor().read().committed_text();
-
-                    let apply_change = match &on_validate {
-                        Some(on_validate) => {
-                            let mut editor = editable.editor_mut().write();
-                            let validator = InputValidator::new(text.clone());
-                            on_validate.call(validator.clone());
-                            if !validator.is_valid() {
-                                if let Some(selection) = editor.undo() {
-                                    *editor.selection_mut() = selection;
-                                }
-                                editor.editor_history_mut().clear_redos();
-                            }
-                            validator.is_valid()
-                        }
-                        None => true,
-                    };
-
-                    if apply_change {
-                        *value.write() = text;
-                    }
-                    if editable.editor().peek().editor_history().version == previous_history_version
-                    {
-                        follow_cursor();
-                    }
+                    touch.show_menu(false);
+                    change(&key, modifiers);
                 }
             }
         };
@@ -631,7 +624,14 @@ impl Component for Input {
             }
         };
 
-        let on_global_pointer_up = move |_: Event<PointerEventData>| {
+        let on_global_pointer_up = move |e: Event<PointerEventData>| {
+            if matches!(*e, PointerEventData::Touch(_)) {
+                touch.touch_end(editable.editor().peek().has_any_selection());
+            }
+            if *menu_pressed.peek() {
+                menu_pressed.set(false);
+                return;
+            }
             match *status.read() {
                 InputStatus::Idle if a11y_id.is_focused() => {
                     editable.process_event(EditableEvent::Release);
@@ -728,6 +728,32 @@ impl Component for Input {
             _ => AccessibilityRole::TextInput,
         };
 
+        let edit_menu =
+            (self.enabled && focus().is_focused() && touch.is_menu_shown()).then(|| {
+                let has_selection = editable.editor().read().has_any_selection();
+                let on_action = move |action: EditAction| {
+                    change_on_action(&action.key(), Modifiers::CONTROL);
+                    // Select all keeps the menu up, to copy or cut next.
+                    touch.show_menu(action == EditAction::SelectAll);
+                };
+                // Global, above the field: sized by its own content, not the field's width.
+                let field = area.read();
+                rect()
+                    .position(
+                        Position::new_global()
+                            .top(field.min_y() - padding.top() - 48.)
+                            .left(field.min_x() - padding.left()),
+                    )
+                    .layer(Layer::Overlay)
+                    // Room to lay out on one line (an absolute child would get the
+                    // field's width); the empty part takes no events.
+                    .width(Size::window_percent(100.))
+                    .child(
+                        EditMenu::new(EditAction::available(has_selection, !is_masked), on_action)
+                            .on_press_start(move |_| menu_pressed.set(true)),
+                    )
+            });
+
         rect()
             .a11y_id(a11y_id)
             .a11y_enabled(self.enabled)
@@ -756,6 +782,7 @@ impl Component for Input {
             .background(background.mul_if(!self.enabled, 0.85))
             .border(border)
             .corner_radius(theme_layout.corner_radius)
+            .maybe_child(edit_menu)
             .content(Content::Flex)
             .direction(Direction::Horizontal)
             .cross_align(Alignment::center())
@@ -785,7 +812,29 @@ impl Component for Input {
                             .on_sized(on_paragraph_sized)
                             .min_width(Size::percent(100.))
                             .maybe(self.multiline, |el| el.max_width(Size::percent(100.)))
-                            .maybe(self.enabled, |el| el.on_focus_press(on_focus_press))
+                            .maybe(self.enabled, |el| {
+                                el.on_focus_press(on_focus_press)
+                                    .on_touch_start(move |e: Event<TouchEventData>| {
+                                        touch.touch_start(e.global_location, editable, || {})
+                                    })
+                                    .on_touch_end(move |_: Event<TouchEventData>| {
+                                        touch
+                                            .touch_end(editable.editor().peek().has_any_selection())
+                                    })
+                                    .on_touch_move(move |e: Event<TouchEventData>| {
+                                        touch.touch_move(e.global_location);
+                                        if touch.is_dragging() {
+                                            // The long press drives the selection now.
+                                            is_dragging.set_if_modified(false);
+                                            touch.drag(
+                                                editable,
+                                                &holder.read(),
+                                                EditorLine::SingleParagraph,
+                                                e.element_location,
+                                            );
+                                        }
+                                    })
+                            })
                             .padding(theme_layout.padding)
                             .cursor_index(cursor_index)
                             .cursor_color(cursor_color)

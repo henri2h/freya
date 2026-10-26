@@ -2,36 +2,16 @@ pub use euclid::Rect;
 
 use crate::{
     custom_measurer::LayoutMeasurer,
-    geometry::{
-        Area,
-        Size2D,
-    },
+    geometry::{Area, Size2D},
     node::Node,
     prelude::{
-        AlignAxis,
-        Alignment,
-        AlignmentDirection,
-        AreaConverter,
-        AreaModel,
-        AreaOf,
-        Available,
-        AvailableAreaModel,
-        Content,
-        Direction,
-        Inner,
-        LayoutMetadata,
-        Length,
-        Parent,
-        Position,
+        AlignAxis, Alignment, AlignmentDirection, AreaConverter, AreaModel, AreaOf, Available,
+        AvailableAreaModel, Content, Direction, Inner, LayoutMetadata, Length, Parent, Position,
         Torin,
     },
     size::Size,
     torin::DirtyReason,
-    tree_adapter::{
-        LayoutNode,
-        NodeKey,
-        TreeAdapter,
-    },
+    tree_adapter::{LayoutNode, NodeKey, TreeAdapter},
 };
 
 /// Some layout strategies require two-phase measurements
@@ -178,6 +158,10 @@ where
 
             layout_node.offset_x = node.offset_x;
             layout_node.offset_y = node.offset_y;
+            // The inner area holds the offset too (see `move_with_offsets`): a later
+            // relayout rooted at a child starts from it.
+            layout_node.inner_area.origin.x += offset_x.get();
+            layout_node.inner_area.origin.y += offset_y.get();
 
             let layout_node = layout_node.clone();
 

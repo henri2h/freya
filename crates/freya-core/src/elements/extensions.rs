@@ -1,9 +1,6 @@
 use std::{
     borrow::Cow,
-    hash::{
-        Hash,
-        Hasher,
-    },
+    hash::{Hash, Hasher},
 };
 
 use paste::paste;
@@ -12,38 +9,16 @@ use rustc_hash::FxHasher;
 use torin::{
     content::Content,
     gaps::Gaps,
-    prelude::{
-        Alignment,
-        Direction,
-        Length,
-        Position,
-        VisibleSize,
-    },
+    prelude::{Alignment, Direction, Length, Position, VisibleSize},
     size::Size,
 };
 
 use crate::{
-    data::{
-        AccessibilityData,
-        EffectData,
-        LayoutData,
-        Overflow,
-        TextStyleData,
-    },
+    data::{AccessibilityData, EffectData, LayoutData, Overflow, TextStyleData},
     diff_key::DiffKey,
-    element::{
-        Element,
-        EventHandlerType,
-        EventHandlers,
-    },
+    element::{Element, EventHandlerType, EventHandlers},
     elements::{
-        image::{
-            AspectRatio,
-            Image,
-            ImageCover,
-            ImageData,
-            SamplingMode,
-        },
+        image::{AspectRatio, Image, ImageCover, ImageData, SamplingMode},
         label::Label,
         paragraph::Paragraph,
         rect::Rect,
@@ -51,30 +26,18 @@ use crate::{
     event_handler::EventHandler,
     events::{
         data::{
-            Event,
-            KeyboardEventData,
-            MouseEventData,
-            SizedEventData,
-            StyledEventData,
-            VisibleEventData,
-            WheelEventData,
+            Event, KeyboardEventData, MouseEventData, SizedEventData, StyledEventData,
+            VisibleEventData, WheelEventData,
         },
         name::EventName,
     },
     layers::Layer,
     prelude::*,
     style::{
-        font_feature::FontFeature,
-        font_size::FontSize,
-        font_slant::FontSlant,
-        font_weight::FontWeight,
-        font_width::FontWidth,
-        letter_spacing::LetterSpacing,
-        scale::Scale,
-        text_height::TextHeightBehavior,
-        text_overflow::TextOverflow,
-        text_shadow::TextShadow,
-        transform_origin::TransformOrigin,
+        font_feature::FontFeature, font_size::FontSize, font_slant::FontSlant,
+        font_weight::FontWeight, font_width::FontWidth, letter_spacing::LetterSpacing,
+        scale::Scale, text_height::TextHeightBehavior, text_overflow::TextOverflow,
+        text_shadow::TextShadow, transform_origin::TransformOrigin,
     },
 };
 
@@ -819,6 +782,16 @@ pub trait AccessibilityExt: Sized {
     /// Set the text label that describes the element in the accessibility tree.
     fn a11y_alt(mut self, value: impl Into<Box<str>>) -> Self {
         self.get_accessibility_data().builder.set_label(value);
+        self
+    }
+
+    /// The app shows the soft keyboard for this text field itself (e.g. an
+    /// Android `InputConnection` of its own): Freya leaves the keyboard alone
+    /// while it's focused.
+    fn a11y_app_keyboard(mut self) -> Self {
+        self.get_accessibility_data()
+            .builder
+            .set_class_name(crate::accessibility::ime::APP_KEYBOARD_CLASS);
         self
     }
 

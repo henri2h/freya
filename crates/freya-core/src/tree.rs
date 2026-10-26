@@ -1,80 +1,35 @@
-use std::{
-    any::Any,
-    borrow::Cow,
-    collections::VecDeque,
-    fmt::Debug,
-    rc::Rc,
-};
+use std::{any::Any, borrow::Cow, collections::VecDeque, fmt::Debug, rc::Rc};
 
 use bitflags::bitflags;
 use cursor_icon::CursorIcon;
-use freya_engine::prelude::{
-    FontCollection,
-    FontMgr,
-};
+use freya_engine::prelude::{FontCollection, FontMgr};
 use futures_channel::mpsc::UnboundedSender;
 use itertools::Itertools;
 use ragnarok::NodesState;
-use rustc_hash::{
-    FxHashMap,
-    FxHashSet,
-};
+use rustc_hash::{FxHashMap, FxHashSet};
 use torin::{
     node::Node,
-    prelude::{
-        Area,
-        LayoutMeasurer,
-        LayoutNode,
-        PostMeasure,
-        Scaled,
-        Size2D,
-    },
-    torin::{
-        DirtyReason,
-        Torin,
-    },
+    prelude::{Area, LayoutMeasurer, LayoutNode, PostMeasure, Scaled, Size2D},
+    torin::{DirtyReason, Torin},
 };
 
 use crate::{
     accessibility::groups::AccessibilityGroups,
-    data::{
-        AccessibilityState,
-        EffectState,
-        LayerState,
-        TextStyleState,
-    },
-    element::{
-        ElementExt,
-        LayoutContext,
-        PostMeasureContext,
-    },
+    data::{AccessibilityState, EffectState, LayerState, TextStyleState},
+    element::{ElementExt, LayoutContext, PostMeasureContext},
     elements::rect::RectElement,
     events::{
-        data::{
-            EventType,
-            SizedEventData,
-            StyledEventData,
-            VisibleEventData,
-        },
+        data::{EventType, SizedEventData, StyledEventData, VisibleEventData},
         emittable::EmmitableEvent,
         name::EventName,
     },
     extended_hashmap::ExtendedHashMap,
     integration::{
-        AccessibilityDirtyNodes,
-        AccessibilityFocusStrategy,
-        AccessibilityGenerator,
-        EventsChunk,
+        AccessibilityDirtyNodes, AccessibilityFocusStrategy, AccessibilityGenerator, EventsChunk,
     },
     layers::Layers,
     node_id::NodeId,
-    runner::{
-        MutationAdd,
-        MutationModified,
-        MutationMove,
-        MutationRemove,
-        Mutations,
-    },
+    runner::{MutationAdd, MutationModified, MutationMove, MutationRemove, Mutations},
     text_cache::TextCache,
     tree_layout_adapter::TreeAdapterFreya,
 };
@@ -375,12 +330,15 @@ impl Tree {
 
             for (parent_node_id, movements) in mutations.moved {
                 let parent = self.children.get_mut(&parent_node_id).unwrap();
-                for MutationMove { index: to, node_id } in
-                    movements.into_iter().sorted_by_key(|m| m.index)
-                {
-                    let from = parent.iter().position(|id| *id == node_id).unwrap();
-                    parent.remove(from);
-                    parent.insert(to as usize, node_id);
+                // Take the moved children out, then insert them in ascending target
+                // order (see `Runner::apply_diff`): each lands exactly in its slot.
+                let movements = movements
+                    .into_iter()
+                    .sorted_by_key(|m| m.index)
+                    .collect::<Vec<_>>();
+                parent.retain(|id| !movements.iter().any(|m| m.node_id == *id));
+                for MutationMove { index: to, node_id } in movements {
+                    parent.insert((to as usize).min(parent.len()), node_id);
                 }
                 let mut diff = DiffModifies::empty();
                 diff.insert(DiffModifies::REORDER_LAYOUT);

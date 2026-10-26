@@ -1,29 +1,15 @@
-use std::{
-    borrow::Cow,
-    cell::RefCell,
-    rc::Rc,
-};
+use std::{borrow::Cow, cell::RefCell, rc::Rc};
 
 use bytes::Bytes;
-pub use mundy::{
-    AccentColor,
-    Srgba,
-};
+pub use mundy::{AccentColor, Srgba};
 use rustc_hash::FxHashMap;
 use torin::prelude::Size2D;
 
 use crate::{
     accessibility::id::AccessibilityId,
     current_context::CurrentContext,
-    prelude::{
-        GlobalContexts,
-        State,
-        try_consume_root_context,
-    },
-    user_event::{
-        GlobalUserEvent,
-        UserEvent,
-    },
+    prelude::{GlobalContexts, State, try_consume_root_context},
+    user_event::{GlobalUserEvent, UserEvent},
 };
 
 /// How the user is navigating the application.
@@ -157,7 +143,8 @@ impl Platform {
         (self.sender)(event)
     }
 
-    /// Open a URL with the system's default browser.
+    /// Open a URL with the system's default browser (or the [`UrlOpener`],
+    /// when one is set).
     pub fn open_url(&self, url: impl Into<String>) {
         self.send(GlobalUserEvent::OpenUrl(url.into()));
     }
@@ -249,3 +236,9 @@ impl PlatformWindow {
         self.send(UserEvent::SetCustomScaleFactor(custom_scale_factor));
     }
 }
+
+/// Opens the URLs of [`Platform::open_url`] in place of the system's default
+/// handler (the `open` crate, which has no Android backend). Insert it in the
+/// [`GlobalContexts`](crate::prelude::GlobalContexts).
+#[derive(Clone)]
+pub struct UrlOpener(pub Rc<dyn Fn(&str)>);
