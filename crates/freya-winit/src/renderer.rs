@@ -58,7 +58,7 @@ use winit::{
 };
 
 #[cfg(feature = "accessibility")]
-use crate::integration::is_ime_role;
+use crate::integration::wants_platform_keyboard;
 use crate::{
     accessibility::AccessibilityTask,
     clipboard::PendingClipboardRead,
@@ -548,7 +548,9 @@ impl WinitRenderer {
             }
             RendererMessage::App(RendererAppMessage::Command(event)) => match event {
                 AppCommand::OpenUrl(url) => {
-                    if let Err(error) = open::that_detached(&url) {
+                    if let Some(UrlOpener(open)) = self.global_contexts.try_get_context() {
+                        open(&url);
+                    } else if let Err(error) = open::that_detached(&url) {
                         tracing::error!(%error, %url, "Failed to launch URL opener");
                     }
                 }
@@ -1151,7 +1153,7 @@ impl WinitRenderer {
                                     &app.tree,
                                     &title,
                                 );
-                                let ime_allowed = is_ime_role(focused_node.role());
+                                let ime_allowed = wants_platform_keyboard(&focused_node);
                                 app.platform
                                     .focused_accessibility_node
                                     .set_if_modified(focused_node);

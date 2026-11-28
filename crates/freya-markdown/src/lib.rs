@@ -248,10 +248,8 @@ enum Inline {
         url: String,
         alt: String,
     },
-    #[cfg_attr(not(feature = "router"), allow(dead_code))]
     Link {
         url: String,
-        title: Option<String>,
         content: Vec<Inline>,
     },
     /// A raw inline HTML tag, resolved at render time by [`MarkdownViewer::inline_element`].
@@ -495,24 +493,12 @@ fn parse_markdown(content: &str) -> Vec<MarkdownElement> {
                         let title = link_title.take();
                         let content = mem::take(&mut link_content);
                         if in_blockquote {
-                            blockquote_content.push(Inline::Link {
-                                url,
-                                title,
-                                content,
-                            });
+                            blockquote_content.push(Inline::Link { url, content });
                         } else if let Some(item) = item_stack.last_mut() {
-                            item.content.push(Inline::Link {
-                                url,
-                                title,
-                                content,
-                            });
+                            item.content.push(Inline::Link { url, content });
                         } else if in_paragraph {
                             current_content.extend(current_spans.drain(..).map(Inline::Span));
-                            current_content.push(Inline::Link {
-                                url,
-                                title,
-                                content,
-                            });
+                            current_content.push(Inline::Link { url, content });
                         } else {
                             elements.push(MarkdownElement::Link {
                                 url,
@@ -628,6 +614,36 @@ fn styled_span(span: &TextSpan, text_color: Color, code_color: Color) -> Span<'s
     }
 }
 
+/// A link's text: in `link_color` and underlined (which tells it apart when
+/// that colour is the text's own).
+#[cfg(feature = "router")]
+fn render_link_content(
+    content: &[Inline],
+    base_font_size: f32,
+    link_color: Color,
+    code_color: Color,
+    inline_element: Option<&Callback<String, Option<Element>>>,
+) -> Paragraph {
+    let mut result = paragraph().font_size(base_font_size);
+    for item in content {
+        result = match item {
+            Inline::Span(span) => result.span(
+                styled_span(span, link_color, code_color)
+                    .text_decoration(TextDecoration::Underline),
+            ),
+            other => result.child(render_content(
+                std::slice::from_ref(other),
+                base_font_size,
+                link_color,
+                link_color,
+                code_color,
+                inline_element,
+            )),
+        };
+    }
+    result
+}
+
 /// Render text spans as a paragraph element.
 fn render_spans(
     spans: &[TextSpan],
@@ -722,6 +738,10 @@ fn render_image(_url: &str, alt: &str, text_color: Color) -> Element {
 
 /// Render a paragraph's content, flowing inline links (colored with `link_color`) and images
 /// between the text.
+///
+/// A link's text is spans of the paragraph itself, underlined, so it wraps with the text around
+/// it (an inline element only gets the width the text leaves it, none in a paragraph sized to
+/// its content); a press on the paragraph opens the link under it.
 fn render_content(
     content: &[Inline],
     base_font_size: f32,
@@ -731,54 +751,109 @@ fn render_content(
     inline_element: Option<&Callback<String, Option<Element>>>,
 ) -> Paragraph {
     let mut result = paragraph().font_size(base_font_size);
+    // Ranges as Skia indexes the text: UTF-16 units, one per inline element.
+    let mut links: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let len = std::cell::Cell::new(0);
+    let push = |result: Paragraph, item: &Inline, color: Color, underline: bool| match item {
+        Inline::Span(span) => {
+            len.set(len.get() + span.text.encode_utf16().count());
+            let styled = styled_span(span, color, code_color);
+            result.span(if underline {
+                styled.text_decoration(TextDecoration::Underline)
+            } else {
+                styled
+            })
+        }
+        Inline::Image { url, alt } => {
+            len.set(len.get() + 1);
+            result.child(render_image(url, alt, text_color))
+        }
+        Inline::Html(raw) => match inline_element.and_then(|handler| handler.call(raw.clone())) {
+            Some(element) => {
+                len.set(len.get() + 1);
+                result.child(element)
+            }
+            None => {
+                len.set(len.get() + raw.encode_utf16().count());
+                result.span(Span::new(raw.clone()).color(color))
+            }
+        },
+        Inline::Link { .. } => result,
+    };
     for item in content {
         result = match item {
-            Inline::Span(span) => result.span(styled_span(span, text_color, code_color)),
-            Inline::Image { url, alt } => result.child(render_image(url, alt, text_color)),
-            Inline::Html(raw) => {
-                match inline_element.and_then(|handler| handler.call(raw.clone())) {
-                    Some(element) => result.child(element),
-                    None => result.span(Span::new(raw.clone()).color(text_color)),
+            Inline::Link { url, content, .. } => {
+                let start = len.get();
+                for inner in content {
+                    result = push(result, inner, link_color, true);
                 }
+                links.push((start..len.get(), url.clone()));
+                result
             }
-            #[cfg(feature = "router")]
-            Inline::Link {
-                url,
-                title,
-                content,
-            } => {
-                let mut tooltip = LinkTooltip::Default;
-                if let Some(title) = title
-                    && !title.is_empty()
-                {
-                    tooltip = LinkTooltip::Custom(title.clone());
-                }
-                result.child(
-                    Link::new(url.clone())
-                        .tooltip(tooltip)
-                        .child(render_content(
-                            content,
-                            base_font_size,
-                            link_color,
-                            link_color,
-                            code_color,
-                            inline_element,
-                        )),
-                )
-            }
-            #[cfg(not(feature = "router"))]
-            Inline::Link { content, .. } => {
-                content.iter().fold(result, |paragraph, item| match item {
-                    Inline::Span(span) => paragraph.span(styled_span(span, link_color, code_color)),
-                    Inline::Image { url, alt } => {
-                        paragraph.child(render_image(url, alt, text_color))
-                    }
-                    _ => paragraph,
-                })
-            }
+            item => push(result, item, text_color, false),
         };
     }
+    if links.is_empty() {
+        return result;
+    }
+    let holder = ParagraphHolder::default();
     result
+        .holder(holder.clone())
+        .on_press(move |e: freya_core::prelude::Event<PressEventData>| {
+            let location = match &*e {
+                PressEventData::Mouse(mouse) => mouse.element_location,
+                PressEventData::Touch(touch) => touch.element_location,
+                _ => return,
+            };
+            let location = holder.visible_location(location);
+            let url = {
+                let inner = holder.0.borrow();
+                let Some(inner) = inner.as_ref() else {
+                    return;
+                };
+                let (x, y) = (location * inner.scale_factor).to_tuple();
+                let (x, y) = (x as f32, y as f32);
+                links.iter().find_map(|(range, url)| {
+                    inner
+                        .paragraph
+                        .get_rects_for_range(
+                            range.clone(),
+                            freya_engine::prelude::RectHeightStyle::Max,
+                            freya_engine::prelude::RectWidthStyle::Tight,
+                        )
+                        .iter()
+                        .any(|r| {
+                            (r.rect.left..=r.rect.right).contains(&x)
+                                && (r.rect.top..=r.rect.bottom).contains(&y)
+                        })
+                        .then(|| url.clone())
+                })
+            };
+            if let Some(url) = url {
+                e.stop_propagation();
+                open_link(url);
+            }
+        })
+}
+
+/// Opens a link's URL: in the browser, or (with the router) the route it names.
+fn open_link(url: String) {
+    #[cfg(feature = "router")]
+    {
+        use freya_router::prelude::{
+            NavigationTarget,
+            RouterContext,
+        };
+        let target: NavigationTarget = url.as_str().into();
+        match target {
+            NavigationTarget::External(url) => Platform::get().open_url(url),
+            to => {
+                RouterContext::get().push(to);
+            }
+        }
+    }
+    #[cfg(not(feature = "router"))]
+    Platform::get().open_url(url);
 }
 
 impl Component for MarkdownViewer {
@@ -905,10 +980,9 @@ impl Component for MarkdownViewer {
 
                     Link::new(url)
                         .tooltip(tooltip)
-                        .child(render_content(
+                        .child(render_link_content(
                             &content,
                             paragraph_size,
-                            color_link,
                             color_link,
                             color_code,
                             self.inline_element.as_ref(),

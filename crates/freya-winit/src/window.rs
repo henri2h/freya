@@ -81,7 +81,7 @@ use crate::{
         GraphicsContext,
         GraphicsDriver,
     },
-    integration::is_ime_role,
+    integration::wants_platform_keyboard,
     platform_drag::PlatformDragState,
     plugins::{
         PluginEvent,
@@ -256,7 +256,7 @@ impl AppWindow {
         let node_id = self.accessibility.focused_node_id().unwrap();
         let layout_node = self.tree.layout.get(&node_id).unwrap();
         let focused_node = AccessibilityTree::create_node(node_id, layout_node, &self.tree, &title);
-        let ime_allowed = is_ime_role(focused_node.role());
+        let ime_allowed = wants_platform_keyboard(&focused_node);
         self.platform
             .focused_accessibility_node
             .set_if_modified(focused_node);
