@@ -442,3 +442,110 @@ pub fn bottom_anchored_view_scrolled_to_the_end_keeps_the_last_row() {
         parked - 40.
     );
 }
+
+thread_local! {
+    static KEYBOARD: std::cell::Cell<f32> = const { std::cell::Cell::new(0.) };
+}
+
+/// Scrolled up while something under the view (a keyboard) shrinks it, then
+/// that goes away: the distance from the end is longer than the view can now
+/// scroll, and must be clamped, or the content hangs below the top edge with
+/// its end hidden under the bottom one.
+#[test]
+pub fn bottom_anchored_view_clamps_when_the_viewport_grows_back() {
+    fn app() -> impl IntoElement {
+        let mut scroll_controller = use_scroll_controller(|| ScrollConfig {
+            default_vertical_position: ScrollPosition::End,
+            vertical_anchor: ScrollAnchor::Bottom,
+            ..Default::default()
+        });
+        let mut keyboard = use_state(|| 0f32);
+        use_hook(move || {
+            spawn(async move {
+                timer(Duration::from_millis(50)).await;
+                keyboard.set(400.);
+                timer(Duration::from_millis(50)).await;
+                // Scrolled up (from the start: 200px down the content) while
+                // the view is 100px tall.
+                scroll_controller.scroll_to_y(200.);
+                timer(Duration::from_millis(50)).await;
+                keyboard.set(0.);
+            })
+        });
+        KEYBOARD.with(|k| k.set(*keyboard.read()));
+        rect()
+            .expanded()
+            .content(Content::Flex)
+            .child(
+                ScrollView::new_controlled(scroll_controller)
+                    .height(Size::flex(1.))
+                    .children((0..11).map(|i| {
+                        label()
+                            .key(i)
+                            .height(Size::px(50.))
+                            .text(format!("{i} Hello, World!"))
+                            .into_element()
+                    })),
+            )
+            .child(rect().height(Size::px(*keyboard.read())))
+    }
+
+    let mut test = launch_test(app);
+    test.sync_and_update();
+    test.poll(Duration::from_millis(10), Duration::from_millis(300));
+    assert_eq!(KEYBOARD.with(|k| k.get()), 0.);
+    let view_top = scrollview(&mut test).layout().area.min_y();
+    let first_top = row_top(&test, "0 ");
+    assert!(
+        first_top <= view_top + 0.5,
+        "the content should start at the view's top {view_top}, got {first_top}"
+    );
+}
+
+thread_local! {
+    static ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(20) };
+}
+
+/// Scrolled up in a bottom-anchored view, rows arriving at the end (chat
+/// messages) don't move what is on screen once reported; at the end the
+/// view follows them.
+#[test]
+pub fn bottom_anchored_view_keeps_content_when_rows_arrive() {
+    fn app() -> impl IntoElement {
+        let mut scroll_controller = use_scroll_controller(|| ScrollConfig {
+            default_vertical_position: ScrollPosition::End,
+            vertical_anchor: ScrollAnchor::Bottom,
+            ..Default::default()
+        });
+        let mut rows = use_state(|| 20usize);
+        use_hook(move || {
+            spawn(async move {
+                timer(Duration::from_millis(50)).await;
+                scroll_controller.scroll_to_distance_from_end(300., false);
+                timer(Duration::from_millis(50)).await;
+                rows.set(22);
+                scroll_controller.content_added_at_end(100., 32.);
+            })
+        });
+        ROWS.with(|r| r.set(*rows.read()));
+        ScrollView::new_controlled(scroll_controller).children((0..*rows.read()).map(|i| {
+            label()
+                .key(i)
+                .height(Size::px(50.))
+                .text(format!("{i} Hello, World!"))
+                .into_element()
+        }))
+    }
+
+    let mut test = launch_test(app);
+    test.sync_and_update();
+    test.poll(Duration::from_millis(10), Duration::from_millis(80));
+    let before = row_top(&test, "5 ");
+    test.poll(Duration::from_millis(10), Duration::from_millis(100));
+    assert_eq!(ROWS.with(|r| r.get()), 22);
+    let after = row_top(&test, "5 ");
+    assert!(
+        (after - before).abs() < 0.5,
+        "row 5 should stay at {before}, got {after}"
+    );
+}

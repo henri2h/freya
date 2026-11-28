@@ -1034,6 +1034,20 @@ impl WinitRenderer {
 
                     let scale_factor = app.effective_scale_factor();
                     hotpath::measure_block!("RedrawRequested", {
+                        // Input that arrived since the last update goes into
+                        // this frame. Left for `about_to_wait`, it waits behind
+                        // the frame (presenting blocks until vsync): a frame of
+                        // latency, the content trailing a moving finger.
+                        if app.event_buffer.deadline().is_some() {
+                            app.event_buffer.interval = frame_interval(app.window.as_ref());
+                            app.process_buffered_events(
+                                &mut self.font_collection,
+                                &self.font_manager,
+                                &self.fallback_fonts,
+                                &mut self.plugins,
+                                PluginHandle::new(&self.proxy),
+                            );
+                        }
                         app.measure_layout(
                             &mut self.font_collection,
                             &self.font_manager,

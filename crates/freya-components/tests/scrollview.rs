@@ -1,4 +1,7 @@
-use std::time::Duration;
+use std::time::{
+    Duration,
+    Instant,
+};
 
 use freya::prelude::*;
 use freya_testing::prelude::*;
@@ -644,23 +647,22 @@ pub fn scroll_view_drag_scrolling_release_stops() {
 
     // Drag down a small amount, then release
     test.press_touch((100., 300.));
+    let last_move = Instant::now();
     test.move_touch((100., 200.));
     test.release_touch((100., 200.));
 
-    // Scrolled 100px: all four items partially in view since content is 800px, viewport 500px
-    assert!(content[0].is_visible());
-    assert!(content[1].is_visible());
-    assert!(content[2].is_visible());
-    assert!(!content[3].is_visible());
+    // Scrolled 100px, and a fling continues it from the last move by the time
+    // since it (at most 50 ms), at under 12000 px/s (100 px in 1/120 s).
+    let released = content[0].layout().area.min_y();
+    let max_ahead = 15000. * last_move.elapsed().as_secs_f32().min(0.05) + 1.;
+    assert!(
+        (-100. - max_ahead..=-100.).contains(&released),
+        "{released} (max {max_ahead} past -100)"
+    );
 
     // Move touch further after releasing, should NOT scroll further
     test.move_touch((100., 50.));
-
-    // Visibility should remain unchanged since drag ended on release
-    assert!(content[0].is_visible());
-    assert!(content[1].is_visible());
-    assert!(content[2].is_visible());
-    assert!(!content[3].is_visible());
+    assert_eq!(content[0].layout().area.min_y(), released);
 }
 
 #[test]

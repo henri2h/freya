@@ -185,6 +185,16 @@ pub fn handle_key_event(
     Some(position)
 }
 
+/// Rounds a scroll position to the device's pixel grid: positions land
+/// between logical pixels, and content painted between physical ones blurs.
+#[doc(hidden)]
+pub fn snap_to_pixels(position: ScrollPoint, scale_factor: f64) -> ScrollPoint {
+    if scale_factor <= 0. {
+        return position;
+    }
+    (position * scale_factor).round() / scale_factor
+}
+
 /// Drags `position` (measured from the start, `0` up to `range`) by `delta`
 /// (positive toward the end), sending whatever goes past an edge into the
 /// returned overscroll instead: positive past the start, negative past the end.

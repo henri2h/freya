@@ -29,6 +29,7 @@ use crate::scrollviews::{
         handle_key_event,
         is_scrollbar_visible,
         overscroll_stretch,
+        snap_to_pixels,
     },
     touch_drag::use_touch_drag,
     use_scroll_controller,
@@ -528,8 +529,11 @@ impl<D: PartialEq + 'static, B: Fn(VirtualItem, &D) -> Element + 'static> Compon
         let corrected_scrolled_y =
             get_corrected_scroll_position(inner_height, viewport_height, scrolled_y);
 
-        let smooth_position = scroll_controller
-            .animated_position(ScrollPoint::new(corrected_scrolled_x, corrected_scrolled_y));
+        let smooth_position = snap_to_pixels(
+            scroll_controller
+                .animated_position(ScrollPoint::new(corrected_scrolled_x, corrected_scrolled_y)),
+            *Platform::get().current_window().scale_factor.read(),
+        );
         let rendered_position = ScrollPoint::new(
             get_corrected_scroll_position(inner_width, viewport_width, smooth_position.x),
             get_corrected_scroll_position(inner_height, viewport_height, smooth_position.y),
@@ -566,14 +570,10 @@ impl<D: PartialEq + 'static, B: Fn(VirtualItem, &D) -> Element + 'static> Compon
                 clicking_scrollbar.set_if_modified(None);
             }
 
-            if touch_drag.release() && drag_scrolling {
+            if touch_drag.release() && drag_scrolling && !scroll_controller.touch_released() {
                 e.prevent_default();
                 let content = ScrollSize::new(inner_width, inner_height);
-                scroll_controller.release_drag(
-                    rendered_position,
-                    content,
-                    size.read().area.size.to_f64(),
-                );
+                scroll_controller.release_drag(content, size.read().area.size.to_f64());
             }
         };
 
@@ -602,11 +602,9 @@ impl<D: PartialEq + 'static, B: Fn(VirtualItem, &D) -> Element + 'static> Compon
             if !animate {
                 scroll_controller.stop();
             }
-            let position = if animate || follows_scroll_controller {
-                scroll_controller.position()
-            } else {
-                rendered_position
-            };
+            // The controller's position either way: several pixel-wheel
+            // events of one frame must add up (see `current_position`).
+            let position = scroll_controller.current_position();
             let local_bounds = (
                 ScrollSize::new(inner_width, inner_height),
                 ScrollSize::new(viewport_width, viewport_height),
@@ -652,8 +650,11 @@ impl<D: PartialEq + 'static, B: Fn(VirtualItem, &D) -> Element + 'static> Compon
         };
 
         let on_capture_global_pointer_move = move |e: Event<PointerEventData>| {
-            if drag_scrolling && let Some(delta) = touch_drag.movement(e.global_location()) {
-                scroll_controller.drag_content(rendered_position, delta, direction);
+            if drag_scrolling
+                && !scroll_controller.touch_released()
+                && let Some(delta) = touch_drag.movement(e.global_location())
+            {
+                scroll_controller.drag_content(delta, direction);
 
                 e.prevent_default();
                 timeout.reset();

@@ -203,6 +203,8 @@ pub struct ScrollController {
     overscroll_task: State<Option<TaskHandle>>,
     /// Bumped when the scroll view claims a touch drag or sees a touch end.
     touch_generation: State<u64>,
+    /// Whether [`ScrollController::release_touch`] gave up the current touch.
+    touch_released: State<bool>,
 }
 
 impl From<ScrollController> for (f64, f64) {
@@ -233,6 +235,7 @@ impl ScrollController {
             overscroll_axis: State::create(Direction::Vertical),
             overscroll_task: State::create(None),
             touch_generation: State::create(0),
+            touch_released: State::create(false),
         }
     }
 
@@ -305,11 +308,12 @@ impl ScrollController {
 
     /// Updates the content and viewport bounds used to clamp scroll positions.
     ///
-    /// A [`Bottom`](ScrollAnchor::Bottom)-anchored position needs no correction
-    /// here unless scrolled to the end: it is stored relative to the end of the
-    /// content and resolved on every read, so it already accounts for whatever
-    /// the content just did. Recording the sizes is what makes that resolution
-    /// possible.
+    /// A [`Bottom`](ScrollAnchor::Bottom)-anchored position is stored relative
+    /// to the end of the content and resolved on every read, so content
+    /// arriving above needs no correction here. It is only clamped to the new
+    /// scrollable height: when that shrinks (the viewport grows back after a
+    /// keyboard, content unloads), a stored distance past it would paint the
+    /// content pushed down, its end hidden below the viewport.
     pub fn apply_layout(&mut self, content_size: ScrollSize, viewport_size: ScrollSize) {
         self.bounds
             .set_if_modified(Some((content_size, viewport_size)));
@@ -322,7 +326,23 @@ impl ScrollController {
         self.scroll_to_x(x);
         if y == Self::END || self.vertical_anchor == ScrollAnchor::Top {
             self.scroll_to_y(y);
+        } else {
+            let max = Self::scrollable_height(content_size.height, viewport_size.height);
+            self.set_stored_y(y.clamp(-max, 0.));
         }
+    }
+
+    /// The position from the start, bounded by the content as of the last
+    /// layout. Input moves the content from here rather than from the rendered
+    /// position: input is handled once per frame, and each event of a frame
+    /// applied on top of the position as of the last render would leave only
+    /// the last one counted.
+    pub(crate) fn current_position(&self) -> ScrollPoint {
+        let (x, y) = *self.scroll.peek();
+        ScrollPoint::new(
+            self.bounded_position(x, Direction::Horizontal),
+            self.bounded_position(self.as_offset_from_start(y), Direction::Vertical),
+        )
     }
 
     /// Reads the current scroll position in pixels.
@@ -373,6 +393,65 @@ impl ScrollController {
             Direction::Horizontal => self.scroll_to_x(to),
         };
     }
+
+    /// How far, in pixels, the view is from being scrolled to the end: 0 at the end.
+    ///
+    /// For a [`Bottom`](ScrollAnchor::Bottom) anchor this is what the
+    /// controller stores, so it is exact whatever the content just did; a
+    /// position measured from the end survives content loading above.
+    pub fn distance_from_end(&self) -> f64 {
+        let stored = self.scroll.peek().1;
+        if stored == Self::END {
+            return 0.;
+        }
+        match self.vertical_anchor {
+            ScrollAnchor::Bottom => -stored,
+            ScrollAnchor::Top => self.last_scrollable_height() - stored,
+        }
+    }
+
+    /// Scrolls to `distance` pixels before the end (see
+    /// [`distance_from_end`](Self::distance_from_end)), clamped at the next
+    /// layout. `animate` eases there from where the view is.
+    ///
+    /// For a [`Bottom`](ScrollAnchor::Bottom) anchor it needs no content
+    /// size, so it is right even when called before the layout that measures
+    /// content just added.
+    pub fn scroll_to_distance_from_end(&mut self, distance: f64, animate: bool) {
+        let from = self.animated_stored_position();
+        if animate {
+            self.animate_from(from);
+        } else {
+            self.stop();
+        }
+        let distance = distance.max(0.);
+        match self.vertical_anchor {
+            ScrollAnchor::Bottom => self.set_stored_y(-distance),
+            ScrollAnchor::Top => {
+                self.scroll_to_y(self.last_scrollable_height() - distance);
+            }
+        }
+    }
+
+    /// Content `by` pixels tall was added past the end of a
+    /// [`Bottom`](ScrollAnchor::Bottom)-anchored view (a new message under a
+    /// chat scrolled up): keeps showing the same content instead of letting
+    /// the anchor move it up. Within `follow_within` pixels of the end the
+    /// view keeps following the end instead.
+    pub fn content_added_at_end(&mut self, by: f64, follow_within: f64) {
+        if self.vertical_anchor != ScrollAnchor::Bottom || by <= 0. {
+            return;
+        }
+        let stored = self.scroll.peek().1;
+        if stored == Self::END || -stored <= follow_within {
+            return;
+        }
+        self.set_stored_y(stored - by);
+        // A fling running in stored space must move with its target.
+        if self.task.peek().is_some() {
+            self.damp.write().position.y -= by;
+        }
+    }
 }
 
 /// Creates a [`ScrollController`], configured by the returned [`ScrollConfig`].
@@ -404,12 +483,16 @@ const FLING_MAX_REST: Duration = Duration::from_millis(60);
 /// Angular frequency of the spring that settles an overscroll, in radians per second.
 const OVERSCROLL_SPRING: f64 = 14.0;
 
-/// Fastest drag release speed, in pixels per second.
-const FLING_MAX_SPEED: f64 = 8000.0;
+/// Fastest drag release speed, in pixels per second: twice Android's cap
+/// (8000 dp/s), so a hard flick races through a long list.
+const FLING_MAX_SPEED: f64 = 16000.0;
 
 /// Minimum sample interval for touch events delivered together.
 /// 120 is rather a workaround right now, its requires an integration that winit doesnt expose yet.
 const DRAG_MIN_SAMPLE_TIME: f64 = 1.0 / 120.0;
+
+/// Longest catch-up of a fling taking over a drag (see `ScrollController::start`).
+const MAX_FIRST_STEP: Duration = Duration::from_millis(50);
 
 /// Maximum time since the last drag movement that still allows a fling.
 const FLING_RELEASE_TIMEOUT: Duration = Duration::from_millis(100);
@@ -418,18 +501,24 @@ const FLING_RELEASE_TIMEOUT: Duration = Duration::from_millis(100);
 pub(crate) trait ScrollFeel {
     /// Seconds wheel and keyboard scrolls take to reach their destination.
     fn scroll_smoothing_time(&self) -> f64;
-    /// Time constant of a fling's exponential slow down, in seconds.
-    /// A fling travels its release speed times this.
-    fn scroll_fling_time(&self) -> f64;
+    /// Time constant of a fling's exponential slow down, in seconds, for a
+    /// release at `speed` pixels per second. A fling travels `speed` times
+    /// this, so it grows faster than the release speed: a flick carries a
+    /// list several screens while a nudge barely coasts, as on Android.
+    fn scroll_fling_time(&self, speed: f64) -> f64;
 }
+
+/// Release speed, in pixels per second, flung for the platform's base time.
+const FLING_REFERENCE_SPEED: f64 = 1500.;
 
 impl ScrollFeel for TargetPlatform {
     fn scroll_smoothing_time(&self) -> f64 {
         if self.is_mobile() { 0.1 } else { 0.06 }
     }
 
-    fn scroll_fling_time(&self) -> f64 {
-        if self.is_mobile() { 0.6 } else { 0.5 }
+    fn scroll_fling_time(&self, speed: f64) -> f64 {
+        let base = if self.is_mobile() { 0.6 } else { 0.5 };
+        base * (speed / FLING_REFERENCE_SPEED).sqrt().clamp(0.5, 2.)
     }
 }
 
@@ -548,10 +637,20 @@ impl SmoothDamp {
     }
 }
 
-/// Velocity tracked while the content is dragged, to fling with on release.
+/// Drag samples kept to estimate the release speed from.
+const DRAG_SAMPLES: usize = 16;
+
+/// How far back the release speed is estimated from, in seconds.
+const VELOCITY_HORIZON: f64 = 0.1;
+
+/// Where a drag has moved the content, to fling with on release.
 #[derive(Clone, Copy)]
 pub(crate) struct Drag {
-    velocity: ScrollVector,
+    /// Seconds since `start` and travel since then, oldest first.
+    samples: [(f64, ScrollVector); DRAG_SAMPLES],
+    len: usize,
+    start: Instant,
+    travel: ScrollVector,
     last_move: Instant,
     /// Whether the scroll view has claimed the touch and is moving the content.
     active: bool,
@@ -559,9 +658,13 @@ pub(crate) struct Drag {
 
 impl Default for Drag {
     fn default() -> Self {
+        let now = Instant::now();
         Self {
-            velocity: ScrollVector::zero(),
-            last_move: Instant::now(),
+            samples: [(0., ScrollVector::zero()); DRAG_SAMPLES],
+            len: 1,
+            start: now,
+            travel: ScrollVector::zero(),
+            last_move: now,
             active: false,
         }
     }
@@ -570,15 +673,78 @@ impl Default for Drag {
 impl Drag {
     fn track(&mut self, delta: ScrollVector) {
         let now = Instant::now();
-        let elapsed_seconds = now
-            .duration_since(self.last_move)
+        self.travel += delta;
+        // Moves handled back to back were delivered together: spaced as if
+        // sampled at 120 Hz rather than all at once (a huge speed).
+        let previous = self.samples[self.len - 1].0;
+        let time = now
+            .duration_since(self.start)
             .as_secs_f64()
-            .max(DRAG_MIN_SAMPLE_TIME);
-
-        let velocity = (delta / elapsed_seconds).with_max_length(FLING_MAX_SPEED);
-        self.velocity = self.velocity.lerp(velocity, 0.5);
+            .max(previous + DRAG_MIN_SAMPLE_TIME);
+        if self.len == DRAG_SAMPLES {
+            self.samples.copy_within(1.., 0);
+            self.len -= 1;
+        }
+        self.samples[self.len] = (time, self.travel);
+        self.len += 1;
         self.last_move = now;
     }
+
+    /// The speed at the last move: a quadratic fit of the last
+    /// [`VELOCITY_HORIZON`] of samples, like Android's velocity tracker. A
+    /// flick speeds up until the finger lifts; averaging the moves (or a
+    /// straight fit) flings slower than the finger went, a brake on release.
+    fn velocity(&self) -> ScrollVector {
+        let samples = &self.samples[..self.len];
+        let end = samples[samples.len() - 1].0;
+        let recent = samples
+            .iter()
+            .filter(|(time, _)| end - time <= VELOCITY_HORIZON)
+            .map(|&(time, travel)| (time - end, travel))
+            .collect::<Vec<_>>();
+        let velocity = match recent.as_slice() {
+            [] | [_] => ScrollVector::zero(),
+            [(t0, p0), (t1, p1)] => (*p1 - *p0) / (t1 - t0),
+            _ => ScrollVector::new(
+                slope_at_end(recent.iter().map(|(t, p)| (*t, p.x))),
+                slope_at_end(recent.iter().map(|(t, p)| (*t, p.y))),
+            ),
+        };
+        velocity.with_max_length(FLING_MAX_SPEED)
+    }
+}
+
+/// Least squares fit of `p = a + b·t + c·t²` to `(t, p)` samples ending at
+/// `t = 0`: the slope there, `b`.
+fn slope_at_end(samples: impl Iterator<Item = (f64, f64)>) -> f64 {
+    // Normal equations: sums of t^k and of p·t^k.
+    let (mut s, mut sp) = ([0f64; 5], [0f64; 3]);
+    for (t, p) in samples {
+        let mut tk = 1.;
+        for k in 0..5 {
+            s[k] += tk;
+            if k < 3 {
+                sp[k] += p * tk;
+            }
+            tk *= t;
+        }
+    }
+    let m = [[s[0], s[1], s[2]], [s[1], s[2], s[3]], [s[2], s[3], s[4]]];
+    let det = |m: [[f64; 3]; 3]| {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    };
+    let d = det(m);
+    if d.abs() < f64::EPSILON {
+        return 0.;
+    }
+    // Cramer's rule for b: the second column replaced by the right side.
+    let mut mb = m;
+    for (row, value) in mb.iter_mut().zip(sp) {
+        row[1] = value;
+    }
+    det(mb) / d
 }
 
 /// Follows the target held by a [`ScrollController`].
@@ -599,6 +765,7 @@ impl ScrollController {
     pub fn animate_from(&mut self, current: ScrollPoint) {
         self.start(
             current,
+            Instant::now(),
             None,
             TargetPlatform::get().scroll_smoothing_time(),
             None,
@@ -610,9 +777,13 @@ impl ScrollController {
         self.animated_position(self.stored_position())
     }
 
+    /// Animates from `current`, where the content was at `since`. A fling
+    /// continues a drag from its last move: caught up to now before its first
+    /// frame, or that frame repeats the drag's last one.
     fn start(
         &mut self,
         current: ScrollPoint,
+        since: Instant,
         velocity: Option<ScrollVector>,
         smooth_time: f64,
         fling_overshoot: Option<ScrollVector>,
@@ -637,21 +808,42 @@ impl ScrollController {
         let ticker = RenderingTicker::get();
         let platform = Platform::get().current_window();
         let animation_clock = AnimationClock::get();
+
+        let now = Instant::now();
+        let behind = animation_clock
+            .correct_elapsed_duration(now.saturating_duration_since(since).min(MAX_FIRST_STEP));
+        if !behind.is_zero() {
+            let target = self.stored_position();
+            let step = self.damp.write().advance(target, behind.as_secs_f64());
+            if let Step::Hit(impact) = step {
+                self.absorb(impact);
+            }
+        }
         let mut scroll_controller = *self;
         let mut damp = self.damp;
         let mut task = self.task;
 
         let animation_task = spawn(async move {
             platform.request_redraw();
-            let mut previous_frame = Instant::now();
+            let mut previous_frame = now;
 
             loop {
                 ticker.tick().await;
 
+                // Whole display frames: when a frame is rendered varies by a
+                // few milliseconds, while the display shows them evenly.
+                let frame = ticker.last_frame();
+                let period = ticker.frame_period();
+                let frames = (frame
+                    .saturating_duration_since(previous_frame)
+                    .as_secs_f64()
+                    / period.as_secs_f64())
+                .round()
+                .max(1.);
+                previous_frame = frame;
                 let elapsed_seconds = animation_clock
-                    .correct_elapsed_duration(previous_frame.elapsed())
+                    .correct_elapsed_duration(period.mul_f64(frames))
                     .as_secs_f64();
-                previous_frame = Instant::now();
 
                 let target = scroll_controller.stored_position();
                 let step = damp.write().advance(target, elapsed_seconds);
@@ -682,7 +874,7 @@ impl ScrollController {
                 if self.drag.peek().last_move.elapsed() < FLING_RELEASE_TIMEOUT
                     && let Some((content, viewport)) = bounds
                 {
-                    self.release_drag(self.animated_stored_position(), content, viewport);
+                    self.release_drag(content, viewport);
                 }
                 self.drag.set(Drag::default());
                 return true;
@@ -696,15 +888,25 @@ impl ScrollController {
         false
     }
 
-    /// Freezes the animation and starts a drag from the momentum it caught.
+    /// Freezes the animation and starts a drag.
     pub fn begin_drag(&mut self) {
-        let caught_velocity = self.stop();
+        self.stop();
         self.stop_overscroll();
-        self.drag.set(Drag {
-            velocity: caught_velocity,
-            last_move: Instant::now(),
-            active: false,
-        });
+        self.drag.set(Drag::default());
+        self.touch_released.set_if_modified(false);
+    }
+
+    /// Gives up the current touch: the scroll view ignores its remaining
+    /// moves, e.g. once a long press opened a menu over the list.
+    pub fn release_touch(&mut self) {
+        self.stop();
+        self.drag.write().active = false;
+        self.touch_released.set_if_modified(true);
+    }
+
+    /// Whether [`Self::release_touch`] gave up the current touch.
+    pub(crate) fn touch_released(&self) -> bool {
+        *self.touch_released.peek()
     }
 
     /// Tracks a drag delta in scroll coordinates, positive toward the end.
@@ -737,16 +939,13 @@ impl ScrollController {
         self.task.peek().is_some()
     }
 
-    /// Drags the content by `delta` (positive toward the end) from `position`
-    /// (measured from the start). Past the edges of `direction` the content
-    /// stretches instead of stopping.
-    pub fn drag_content(
-        &mut self,
-        position: ScrollPoint,
-        delta: ScrollVector,
-        direction: Direction,
-    ) {
+    /// Drags the content by `delta` (positive toward the end) from where the
+    /// controller is, not from the rendered position: every move of a frame
+    /// must add up. Past the edges of `direction` the content stretches
+    /// instead of stopping.
+    pub fn drag_content(&mut self, delta: ScrollVector, direction: Direction) {
         self.drag(delta);
+        let position = self.current_position();
         if !self.drag.peek().active {
             self.drag.write().active = true;
             *self.touch_generation.write() += 1;
@@ -784,8 +983,11 @@ impl ScrollController {
 
     /// Ends a drag, flinging when it was fast enough to be a flick, or letting
     /// a stretched edge spring back.
-    /// `from` is in stored space, like [`Self::animate_from`].
-    pub fn release_drag(&mut self, from: ScrollPoint, content: ScrollSize, viewport: ScrollSize) {
+    ///
+    /// The fling starts where the drag left the content, which may not be
+    /// painted yet: the last move and the lift often arrive together. From
+    /// the painted position, the first fling frame would repeat the last one.
+    pub fn release_drag(&mut self, content: ScrollSize, viewport: ScrollSize) {
         self.drag.write().active = false;
         if *self.overscroll.peek() != 0. {
             self.spring_overscroll(0.);
@@ -793,13 +995,13 @@ impl ScrollController {
         }
 
         let drag = *self.drag.peek();
-        if drag.velocity.length() < FLING_MIN_SPEED || drag.last_move.elapsed() > FLING_MAX_REST {
+        let mut velocity = drag.velocity();
+        if velocity.length() < FLING_MIN_SPEED || drag.last_move.elapsed() > FLING_MAX_REST {
             return;
         }
 
         // No fling along an axis the content can't scroll: a vertical flick
         // always drifts a little sideways.
-        let mut velocity = drag.velocity;
         if content.width <= viewport.width {
             velocity.x = 0.;
         }
@@ -810,7 +1012,8 @@ impl ScrollController {
             return;
         }
 
-        let fling_time = TargetPlatform::get().scroll_fling_time();
+        let from = self.animated_stored_position();
+        let fling_time = TargetPlatform::get().scroll_fling_time(velocity.length());
         let projected = from + velocity * fling_time;
         let target_x = get_corrected_scroll_position(content.width, viewport.width, projected.x);
         let projected_y = self.as_offset_from_start(projected.y);
@@ -819,7 +1022,13 @@ impl ScrollController {
         self.scroll_to_x(target_x);
         self.scroll_to_y(target_y);
         let overshoot = projected - self.stored_position();
-        self.start(from, Some(velocity), fling_time, Some(overshoot));
+        self.start(
+            from,
+            drag.last_move,
+            Some(velocity),
+            fling_time,
+            Some(overshoot),
+        );
     }
 
     /// Turns the speed a fling hit the edge with into a stretch that springs back.
@@ -926,6 +1135,47 @@ mod tests {
             smooth_time: 0.6,
             fling_overshoot: Some(overshoot),
         }
+    }
+
+    fn drag_through(samples: &[(f64, f64)]) -> Drag {
+        let mut drag = Drag::default();
+        for &(time, y) in samples {
+            drag.travel = ScrollVector::new(0., y);
+            drag.samples[drag.len] = (time, drag.travel);
+            drag.len += 1;
+        }
+        drag
+    }
+
+    #[test]
+    fn release_speed_is_the_speed_at_the_lift() {
+        // Speeding up to 3000 px/s over 100 ms, sampled at 60 Hz.
+        let frame = 1. / 60.;
+        let accelerating = (1..=6)
+            .map(|i| {
+                let t = i as f64 * frame;
+                (t, 3000. * t * t / (2. * 6. * frame))
+            })
+            .collect::<Vec<_>>();
+        let speed = drag_through(&accelerating).velocity().y;
+        assert!((2900. ..3100.).contains(&speed), "{speed}");
+
+        let steady = (1..=6)
+            .map(|i| (i as f64 * frame, 2000. * i as f64 * frame))
+            .collect::<Vec<_>>();
+        let speed = drag_through(&steady).velocity().y;
+        assert!((1990. ..2010.).contains(&speed), "{speed}");
+    }
+
+    #[test]
+    fn moves_handled_together_are_spaced_out() {
+        let mut drag = Drag::default();
+        for _ in 0..3 {
+            drag.track(ScrollVector::new(0., 10.));
+        }
+        // Three 10 px moves at once: 1/120 s apart, not a near infinite speed.
+        let speed = drag.velocity().y;
+        assert!((1100. ..1300.).contains(&speed), "{speed}");
     }
 
     #[test]

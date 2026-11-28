@@ -33,6 +33,7 @@ use crate::scrollviews::{
         handle_key_event,
         is_scrollbar_visible,
         overscroll_stretch,
+        snap_to_pixels,
     },
     touch_drag::use_touch_drag,
     use_scroll_controller,
@@ -273,8 +274,11 @@ impl Component for ScrollView {
         } else {
             corrected_scrolled_y
         };
-        let smooth_position = scroll_controller
-            .animated_position(ScrollPoint::new(corrected_scrolled_x, animation_target_y));
+        let smooth_position = snap_to_pixels(
+            scroll_controller
+                .animated_position(ScrollPoint::new(corrected_scrolled_x, animation_target_y)),
+            *Platform::get().current_window().scale_factor.read(),
+        );
         let smooth_y_from_start = if anchored_to_bottom {
             smooth_position.y + scrollable_height
         } else {
@@ -349,15 +353,11 @@ impl Component for ScrollView {
                 clicking_scrollbar.set_if_modified(None);
             }
 
-            if touch_drag.release() && drag_scrolling {
+            if touch_drag.release() && drag_scrolling && !scroll_controller.touch_released() {
                 e.prevent_default();
                 let content = size.read().inner_sizes.to_f64();
                 let viewport = size.read().area.size.to_f64();
-                scroll_controller.release_drag(
-                    anchored_position(rendered_position, anchored_to_bottom, scrollable_height),
-                    content,
-                    viewport,
-                );
+                scroll_controller.release_drag(content, viewport);
             }
         };
 
@@ -386,11 +386,9 @@ impl Component for ScrollView {
             if !animate {
                 scroll_controller.stop();
             }
-            let position = if animate || follows_scroll_controller {
-                scroll_controller.position()
-            } else {
-                rendered_position
-            };
+            // The controller's position either way: several pixel-wheel
+            // events of one frame must add up (see `current_position`).
+            let position = scroll_controller.current_position();
             let local_bounds = (
                 size.read().inner_sizes.to_f64(),
                 size.read().area.size.to_f64(),
@@ -436,8 +434,11 @@ impl Component for ScrollView {
         };
 
         let on_capture_global_pointer_move = move |e: Event<PointerEventData>| {
-            if drag_scrolling && let Some(delta) = touch_drag.movement(e.global_location()) {
-                scroll_controller.drag_content(rendered_position, delta, direction);
+            if drag_scrolling
+                && !scroll_controller.touch_released()
+                && let Some(delta) = touch_drag.movement(e.global_location())
+            {
+                scroll_controller.drag_content(delta, direction);
 
                 e.prevent_default();
                 timeout.reset();
