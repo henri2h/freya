@@ -8,6 +8,7 @@ use freya_sdk::timeout::use_timeout;
 use torin::{
     node::Node,
     prelude::{
+        Alignment,
         Direction,
         Length,
     },
@@ -15,6 +16,7 @@ use torin::{
 };
 
 use crate::scrollviews::{
+    ScrollAnchor,
     ScrollBar,
     ScrollBarContext,
     ScrollBarThumbEvents,
@@ -30,6 +32,8 @@ use crate::scrollviews::{
         get_scrollbar_pos_and_size,
         handle_key_event,
         is_scrollbar_visible,
+        overscroll_stretch,
+        snap_to_pixels,
     },
     touch_drag::use_touch_drag,
     use_scroll_controller,
@@ -217,6 +221,20 @@ impl DirectionExt for ScrollView {
 impl ContainerSizeExt for ScrollView {}
 impl ContainerPositionExt for ScrollView {}
 
+/// Re-expresses a position measured from the start in whichever space the
+/// controller stores, so the damping and drag maths stay in one space.
+fn anchored_position(
+    position: ScrollPoint,
+    anchored_to_bottom: bool,
+    scrollable_height: f64,
+) -> ScrollPoint {
+    if anchored_to_bottom {
+        ScrollPoint::new(position.x, position.y - scrollable_height)
+    } else {
+        position
+    }
+}
+
 impl Component for ScrollView {
     fn render(self: &ScrollView) -> impl IntoElement {
         let a11y_id = use_a11y();
@@ -228,6 +246,8 @@ impl Component for ScrollView {
             .scroll_controller
             .unwrap_or_else(|| use_scroll_controller(ScrollConfig::default));
         let mut touch_drag = use_touch_drag(a11y_id);
+        // The touch landed on a running fling: it stops it, and isn't a tap.
+        let mut caught_fling = use_state(|| false);
         let (scrolled_x, scrolled_y) = scroll_controller.into();
         let layout = &self.layout.layout;
         let direction = layout.direction;
@@ -241,8 +261,29 @@ impl Component for ScrollView {
         let corrected_scrolled_y =
             get_corrected_scroll_position(content_size.height, viewport_size.height, scrolled_y);
 
-        let smooth_position = scroll_controller
-            .animated_position(ScrollPoint::new(corrected_scrolled_x, corrected_scrolled_y));
+        let anchored_to_bottom = scroll_controller.vertical_anchor() == ScrollAnchor::Bottom;
+        let scrollable_height = (content_size.height - viewport_size.height).max(0.);
+
+        // Animate in whichever space the position is stored in. Expressed from
+        // the start, a bottom-anchored target moves by the full height of any
+        // content that arrives above the viewport, and the smooth scroll would
+        // chase that shift: a backfill landing mid-scroll would fling the view
+        // back through the history it just fetched.
+        let animation_target_y = if anchored_to_bottom {
+            scroll_controller.stored_vertical()
+        } else {
+            corrected_scrolled_y
+        };
+        let smooth_position = snap_to_pixels(
+            scroll_controller
+                .animated_position(ScrollPoint::new(corrected_scrolled_x, animation_target_y)),
+            *Platform::get().current_window().scale_factor.read(),
+        );
+        let smooth_y_from_start = if anchored_to_bottom {
+            smooth_position.y + scrollable_height
+        } else {
+            smooth_position.y
+        };
         let rendered_position = ScrollPoint::new(
             get_corrected_scroll_position(
                 content_size.width,
@@ -252,9 +293,26 @@ impl Component for ScrollView {
             get_corrected_scroll_position(
                 content_size.height,
                 viewport_size.height,
-                smooth_position.y,
+                smooth_y_from_start,
             ),
         );
+
+        // What actually gets painted. Everything else (wheel, drag, scrollbar,
+        // accessibility) keeps using `rendered_position`, which is always a
+        // distance from the start of the content.
+        //
+        // When anchored to the bottom the children are stacked against the
+        // bottom of the content box (`main_align` below), so the offset is the
+        // distance from the end, which is what the controller stores. That
+        // keeps `content_height` out of the expression: it is only as fresh as
+        // the last `on_sized`, so any offset derived from it paints the first
+        // frame after a prepend in the wrong place. Deliberately unclamped by
+        // the content height for the same reason.
+        let paint_offset_y = if anchored_to_bottom {
+            (-smooth_position.y).max(0.)
+        } else {
+            -rendered_position.y
+        };
 
         let horizontal_scrollbar_is_visible =
             is_scrollbar_visible(self.show_scrollbar, content_size.width, viewport_size.width);
@@ -282,16 +340,24 @@ impl Component for ScrollView {
         let invert_scroll_wheel = self.invert_scroll_wheel;
 
         let on_capture_global_pointer_up = move |e: Event<PointerEventData>| {
+            if matches!(e.data(), PointerEventData::Touch(_)) {
+                scroll_controller.end_touch();
+            }
+            if *caught_fling.peek() {
+                caught_fling.set(false);
+                e.prevent_default();
+            }
+
             if clicking_scrollbar.read().is_some() {
                 e.prevent_default();
                 clicking_scrollbar.set_if_modified(None);
             }
 
-            if touch_drag.release() && drag_scrolling {
+            if touch_drag.release() && drag_scrolling && !scroll_controller.touch_released() {
                 e.prevent_default();
                 let content = size.read().inner_sizes.to_f64();
                 let viewport = size.read().area.size.to_f64();
-                scroll_controller.release_drag(rendered_position, content, viewport);
+                scroll_controller.release_drag(content, viewport);
             }
         };
 
@@ -320,11 +386,9 @@ impl Component for ScrollView {
             if !animate {
                 scroll_controller.stop();
             }
-            let position = if animate || follows_scroll_controller {
-                scroll_controller.position()
-            } else {
-                rendered_position
-            };
+            // The controller's position either way: several pixel-wheel
+            // events of one frame must add up (see `current_position`).
+            let position = scroll_controller.current_position();
             let local_bounds = (
                 size.read().inner_sizes.to_f64(),
                 size.read().area.size.to_f64(),
@@ -354,7 +418,7 @@ impl Component for ScrollView {
                 && ((x_movement != 0. && scroll_position_x != position.x)
                     || (y_movement != 0. && scroll_position_y != position.y))
             {
-                let position = scroll_controller.animated_position(scroll_controller.position());
+                let position = scroll_controller.animated_stored_position();
                 scroll_controller.animate_from(position);
             }
             let changed_y = y_movement != 0. && scroll_controller.scroll_to_y(scroll_position_y);
@@ -370,10 +434,11 @@ impl Component for ScrollView {
         };
 
         let on_capture_global_pointer_move = move |e: Event<PointerEventData>| {
-            if drag_scrolling && let Some(delta) = touch_drag.movement(e.global_location()) {
-                scroll_controller.drag(delta);
-                scroll_controller.scroll_to_y(rendered_position.y + delta.y);
-                scroll_controller.scroll_to_x(rendered_position.x + delta.x);
+            if drag_scrolling
+                && !scroll_controller.touch_released()
+                && let Some(delta) = touch_drag.movement(e.global_location())
+            {
+                scroll_controller.drag_content(delta, direction);
 
                 e.prevent_default();
                 timeout.reset();
@@ -430,7 +495,11 @@ impl Component for ScrollView {
                 scroll_with_arrows,
             ) {
                 if target != position {
-                    scroll_controller.animate_from(rendered_position);
+                    scroll_controller.animate_from(anchored_position(
+                        rendered_position,
+                        anchored_to_bottom,
+                        scrollable_height,
+                    ));
                 }
                 scroll_controller.scroll_to_x(target.x);
                 scroll_controller.scroll_to_y(target.y);
@@ -455,6 +524,7 @@ impl Component for ScrollView {
 
         let on_pointer_down = move |e: Event<PointerEventData>| {
             if drag_scrolling && matches!(e.data(), PointerEventData::Touch(_)) {
+                caught_fling.set(scroll_controller.is_animating());
                 scroll_controller.begin_drag();
                 let size = size.read();
                 touch_drag.press(
@@ -465,6 +535,16 @@ impl Component for ScrollView {
                 );
             }
         };
+
+        let overscroll = *scroll_controller.overscroll.read();
+        let stretch = overscroll_stretch(
+            overscroll,
+            match direction {
+                Direction::Vertical => viewport_size.height,
+                Direction::Horizontal => viewport_size.width,
+            },
+            direction,
+        );
 
         rect()
             .width(layout.width.clone())
@@ -478,6 +558,10 @@ impl Component for ScrollView {
                 node.set_scroll_y(rendered_position.y)
             })
             .scrollable(true)
+            .map(
+                stretch.is_some().then_some(Overflow::Clip),
+                |el, overflow| el.overflow(overflow),
+            )
             .map(self.on_sized.clone(), |el, on_sized| el.on_sized(on_sized))
             .on_wheel(on_wheel)
             .on_capture_global_pointer_up(on_capture_global_pointer_up)
@@ -492,6 +576,9 @@ impl Component for ScrollView {
                     .width(container_width)
                     .height(container_height)
                     .horizontal()
+                    .map(stretch, |el, (scale, origin)| {
+                        el.scale(scale).transform_origin(origin)
+                    })
                     .child(
                         rect()
                             .direction(direction)
@@ -499,8 +586,13 @@ impl Component for ScrollView {
                             .height(content_height)
                             .max_width(layout.maximum_width.clone())
                             .max_height(layout.maximum_height.clone())
+                            .map(
+                                (anchored_to_bottom && direction == Direction::Vertical)
+                                    .then_some(Alignment::End),
+                                |el, alignment| el.main_align(alignment),
+                            )
                             .offset_x(-rendered_position.x as f32)
-                            .offset_y(-rendered_position.y as f32)
+                            .offset_y(paint_offset_y as f32)
                             .spacing(layout.spacing.get())
                             .overflow(Overflow::Clip)
                             .on_sized(move |e: Event<SizedEventData>| {

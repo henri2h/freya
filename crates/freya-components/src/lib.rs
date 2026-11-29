@@ -4,6 +4,7 @@ pub mod accordion;
 pub mod activable;
 pub mod activable_context;
 pub mod attached;
+pub mod bottom_sheet;
 pub mod button;
 pub mod cache;
 #[cfg(feature = "calendar")]
@@ -50,6 +51,7 @@ pub mod tile;
 #[cfg(feature = "titlebar")]
 pub mod titlebar;
 pub mod tooltip;
+pub mod touch_edit;
 pub mod typography;
 
 #[cfg(feature = "remote-asset")]

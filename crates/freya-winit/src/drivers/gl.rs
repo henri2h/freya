@@ -232,11 +232,15 @@ impl OpenGLDriver {
             tracing::warn!("Failed to enable OpenGL vsync: {error}");
         }
 
-        load_with(|s| {
+        // Only the functions used here: loading all of them (`gl::load_with`)
+        // costs ~100ms on Android, where each lookup is a `dlsym`.
+        let load = |s: &str| {
             gl_config
                 .display()
                 .get_proc_address(CString::new(s).unwrap().as_c_str())
-        });
+        };
+        GetIntegerv::load_with(load);
+        GetString::load_with(load);
         let interface = Interface::new_load_with(|name| {
             if name == "eglGetCurrentDisplay" {
                 return std::ptr::null();

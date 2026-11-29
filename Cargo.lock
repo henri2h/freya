@@ -2923,6 +2923,8 @@ dependencies = [
  "freya-code-editor",
  "freya-components",
  "freya-core",
+ "freya-engine",
+ "freya-router",
  "pulldown-cmark",
  "torin",
 ]

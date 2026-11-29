@@ -185,6 +185,87 @@ pub fn handle_key_event(
     Some(position)
 }
 
+/// Rounds a scroll position to the device's pixel grid: positions land
+/// between logical pixels, and content painted between physical ones blurs.
+#[doc(hidden)]
+pub fn snap_to_pixels(position: ScrollPoint, scale_factor: f64) -> ScrollPoint {
+    if scale_factor <= 0. {
+        return position;
+    }
+    (position * scale_factor).round() / scale_factor
+}
+
+/// Drags `position` (measured from the start, `0` up to `range`) by `delta`
+/// (positive toward the end), sending whatever goes past an edge into the
+/// returned overscroll instead: positive past the start, negative past the end.
+///
+/// Pulling back towards the content first shrinks the overscroll, and only
+/// scrolls again once it is gone.
+#[doc(hidden)]
+pub fn stretch_drag(position: f64, overscroll: f64, delta: f64, range: f64) -> (f64, f64) {
+    let target = position - overscroll + delta;
+    if target < 0. {
+        (0., -target)
+    } else if target > range {
+        (range, range - target)
+    } else {
+        (target, 0.)
+    }
+}
+
+/// Largest stretch an overscroll can reach, as a fraction of the viewport.
+const MAX_STRETCH: f64 = 0.12;
+
+/// Scale and pivot that render `overscroll` as content stretched from the
+/// pulled edge, like Android's stretch overscroll.
+#[doc(hidden)]
+pub fn overscroll_stretch(
+    overscroll: f64,
+    viewport_size: f64,
+    direction: Direction,
+) -> Option<(Scale, TransformOrigin)> {
+    if overscroll == 0. || viewport_size <= 0. {
+        return None;
+    }
+
+    let pull = overscroll.abs() / viewport_size;
+    let stretch = (1. + MAX_STRETCH * (1. - (-2. * pull).exp())) as f32;
+    let edge = if overscroll > 0. { 0. } else { 1. };
+
+    Some(match direction {
+        Direction::Vertical => (
+            Scale::from((1., stretch)),
+            TransformOrigin::from((0.5, edge)),
+        ),
+        Direction::Horizontal => (
+            Scale::from((stretch, 1.)),
+            TransformOrigin::from((edge, 0.5)),
+        ),
+    })
+}
+
+#[cfg(test)]
+mod stretch_tests {
+    use crate::scrollviews::shared::stretch_drag;
+
+    #[test]
+    fn stretches_past_the_edges() {
+        // Pulling down from the top stretches instead of scrolling.
+        assert_eq!(stretch_drag(10., 0., -30., 500.), (0., 20.));
+        // Pushing up past the end stretches the other way.
+        assert_eq!(stretch_drag(490., 0., 30., 500.), (500., -20.));
+        // Inside the content it is a plain scroll.
+        assert_eq!(stretch_drag(100., 0., 30., 500.), (130., 0.));
+    }
+
+    #[test]
+    fn pulling_back_shrinks_the_stretch_before_scrolling() {
+        assert_eq!(stretch_drag(0., 20., 5., 500.), (0., 15.));
+        assert_eq!(stretch_drag(0., 20., 30., 500.), (10., 0.));
+        assert_eq!(stretch_drag(500., -20., -30., 500.), (490., 0.));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::scrollviews::shared::{

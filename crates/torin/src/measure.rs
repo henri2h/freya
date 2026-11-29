@@ -177,9 +177,13 @@ where
     ) -> (bool, LayoutNode) {
         let reason = self.layout.dirty.get(&node_id).copied();
 
-        // If possible translate all this Node's descendants to avoid relayout
+        // If possible translate all this Node's descendants to avoid relayout. Not while the
+        // parent is measured again: it places its children afresh (an inner-sized one placed
+        // against its bottom or right edge first places them provisionally, then moves the whole
+        // subtree once its size is known), and the cached area here would be moved a second time.
         if reason == Some(DirtyReason::InnerLayout)
             && must_cache_children
+            && !parent_is_dirty
             && let Some(layout_node) = self.layout.get_mut(&node_id)
         {
             // Get the offset difference since the last layout
