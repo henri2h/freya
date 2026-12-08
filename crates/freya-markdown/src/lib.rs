@@ -89,9 +89,9 @@ fn markdown_theme_preference() -> MarkdownViewerThemePreference {
 /// Renders markdown content with support for:
 /// - Headings (h1-h6)
 /// - Paragraphs
-/// - Bold and italic text
+/// - Bold, italic, ~~struck~~ and <u>underlined</u> text
 /// - Code (inline and blocks)
-/// - Lists (ordered and unordered)
+/// - Lists (ordered, unordered and task lists)
 /// - Tables
 /// - Images
 /// - Links
@@ -263,6 +263,10 @@ struct TextSpan {
     bold: bool,
     italic: bool,
     code: bool,
+    /// `~~struck~~`.
+    strike: bool,
+    /// `<u>underlined</u>` (markdown has no syntax of its own for it).
+    underline: bool,
 }
 
 impl TextSpan {
@@ -272,13 +276,23 @@ impl TextSpan {
             bold: false,
             italic: false,
             code: false,
+            strike: false,
+            underline: false,
         }
     }
+}
+
+/// `<u>` (or `</u>` when `closing`), any case, spaces allowed.
+fn is_underline_tag(html: &str, closing: bool) -> bool {
+    let tag: String = html.chars().filter(|c| !c.is_whitespace()).collect();
+    tag.eq_ignore_ascii_case(if closing { "</u>" } else { "<u>" })
 }
 
 fn parse_markdown(content: &str) -> Vec<MarkdownElement> {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TASKLISTS);
 
     let parser = Parser::new_ext(content, options);
     let mut elements = Vec::new();
@@ -313,6 +327,8 @@ fn parse_markdown(content: &str) -> Vec<MarkdownElement> {
 
     let mut bold = false;
     let mut italic = false;
+    let mut strike = false;
+    let mut underline = false;
 
     for event in parser {
         match event {
@@ -361,6 +377,7 @@ fn parse_markdown(content: &str) -> Vec<MarkdownElement> {
                 }
                 Tag::Strong => bold = true,
                 Tag::Emphasis => italic = true,
+                Tag::Strikethrough => strike = true,
                 Tag::BlockQuote(_) => {
                     in_blockquote = true;
                     blockquote_content.clear();
@@ -442,6 +459,7 @@ fn parse_markdown(content: &str) -> Vec<MarkdownElement> {
                 }
                 TagEnd::Strong => bold = false,
                 TagEnd::Emphasis => italic = false,
+                TagEnd::Strikethrough => strike = false,
                 TagEnd::BlockQuote(_) => {
                     in_blockquote = false;
                     elements.push(MarkdownElement::Blockquote {
@@ -521,6 +539,8 @@ fn parse_markdown(content: &str) -> Vec<MarkdownElement> {
                         bold,
                         italic,
                         code: false,
+                        strike,
+                        underline,
                     };
                     current_cell_spans.push(span);
                 } else {
@@ -529,6 +549,8 @@ fn parse_markdown(content: &str) -> Vec<MarkdownElement> {
                         bold,
                         italic,
                         code: false,
+                        strike,
+                        underline,
                     };
                     if in_link {
                         link_content.push(Inline::Span(span));
@@ -553,6 +575,8 @@ fn parse_markdown(content: &str) -> Vec<MarkdownElement> {
                     bold,
                     italic,
                     code: true,
+                    strike,
+                    underline,
                 };
                 if in_table_cell {
                     current_cell_spans.push(span);
@@ -582,6 +606,16 @@ fn parse_markdown(content: &str) -> Vec<MarkdownElement> {
                     current_spans.push(span);
                 }
             }
+            Event::InlineHtml(html) if is_underline_tag(&html, false) => underline = true,
+            Event::InlineHtml(html) if is_underline_tag(&html, true) => underline = false,
+            Event::TaskListMarker(checked) => {
+                let span = TextSpan::new(if checked { "☑ " } else { "☐ " });
+                if let Some(item) = item_stack.last_mut() {
+                    item.content.push(Inline::Span(span));
+                } else {
+                    current_spans.push(span);
+                }
+            }
             Event::InlineHtml(html) => {
                 if in_paragraph && !in_link {
                     current_content.extend(current_spans.drain(..).map(Inline::Span));
@@ -606,6 +640,12 @@ fn styled_span(span: &TextSpan, text_color: Color, code_color: Color) -> Span<'s
     }
     if span.italic {
         styled = styled.font_slant(FontSlant::Italic);
+    }
+    // One decoration per span: struck wins.
+    if span.strike {
+        styled = styled.text_decoration(TextDecoration::LineThrough);
+    } else if span.underline {
+        styled = styled.text_decoration(TextDecoration::Underline);
     }
     if span.code {
         styled.font_family("monospace").color(code_color)
