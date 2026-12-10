@@ -194,17 +194,26 @@ fn nested_scroll_drag_ownership() {
             });
             test.sync_and_update();
 
-            // Start a new drag outside the inner view.
+            // Start a new drag outside the inner view, across the page's axis:
+            // it stays the children's even once it turns along it (a row swipe
+            // drifting vertically must not be taken over by the list).
             let inner_before = position(&test, inner);
             let page_before = position(&test, page);
             test.press_touch((400., 450.));
             test.move_touch((370., 450.));
             assert_eq!(position(&test, inner), inner_before);
-            assert_eq!(position(&test, page).0, page_before.0);
+            assert_eq!(position(&test, page), page_before);
             test.move_touch((370., 420.));
             assert_eq!(position(&test, inner), inner_before);
-            assert_eq!(position(&test, page).1, page_before.1 + 30);
+            assert_eq!(position(&test, page), page_before);
             test.release_touch((370., 420.));
+
+            // A drag along the page's axis is the page's.
+            test.press_touch((400., 450.));
+            test.move_touch((400., 420.));
+            assert_eq!(position(&test, inner), inner_before);
+            assert_eq!(position(&test, page).1, page_before.1 + 30);
+            test.release_touch((400., 420.));
         }
     }
 }

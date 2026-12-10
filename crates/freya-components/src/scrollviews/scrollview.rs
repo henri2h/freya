@@ -70,6 +70,7 @@ pub struct ScrollView {
     follows_scroll_controller: bool,
     invert_scroll_wheel: bool,
     drag_scrolling: bool,
+    focus_on_drag: bool,
     on_sized: Option<EventHandler<Event<SizedEventData>>>,
     scrollbar: Callback<ScrollBarContext, Element>,
     key: DiffKey,
@@ -104,6 +105,7 @@ impl Default for ScrollView {
             follows_scroll_controller: false,
             invert_scroll_wheel: false,
             drag_scrolling: true,
+            focus_on_drag: true,
             on_sized: None,
             scrollbar: ScrollBar::default_renderer(),
             key: DiffKey::None,
@@ -176,6 +178,15 @@ impl ScrollView {
     /// Toggles scrolling by dragging the content, useful mainly for touch input.
     pub fn drag_scrolling(mut self, drag_scrolling: bool) -> Self {
         self.drag_scrolling = drag_scrolling;
+        self
+    }
+
+    /// Toggles whether dragging the content focuses the view (default on, so
+    /// the arrow keys scroll it next). Off for a view that belongs to a text
+    /// field, such as its suggestions: the field keeps the focus and the
+    /// keyboard.
+    pub fn focus_on_drag(mut self, focus_on_drag: bool) -> Self {
+        self.focus_on_drag = focus_on_drag;
         self
     }
 
@@ -252,6 +263,7 @@ impl Component for ScrollView {
         let layout = &self.layout.layout;
         let direction = layout.direction;
         let drag_scrolling = self.drag_scrolling;
+        let focus_on_drag = self.focus_on_drag;
         let follows_scroll_controller = self.follows_scroll_controller;
 
         let content_size = size.read().inner_sizes.to_f64();
@@ -442,7 +454,9 @@ impl Component for ScrollView {
 
                 e.prevent_default();
                 timeout.reset();
-                a11y_id.request_focus();
+                if focus_on_drag {
+                    a11y_id.request_focus();
+                }
                 return;
             }
 
