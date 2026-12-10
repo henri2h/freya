@@ -375,8 +375,12 @@ impl Component for Button {
                         }
                     }
                 })
-                .on_pointer_over(move |_| {
-                    hovering.set_if_modified(true);
+                // Mouse only: a finger has no hover, and one dragging something else (panning a
+                // map) across buttons would otherwise light each one up on its way.
+                .on_pointer_over(move |e: Event<PointerEventData>| {
+                    if matches!(e.data(), PointerEventData::Mouse(_)) {
+                        hovering.set_if_modified(true);
+                    }
                 })
             })
             .on_global_pointer_up(move |e: Event<PointerEventData>| {

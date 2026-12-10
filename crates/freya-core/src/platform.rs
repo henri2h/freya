@@ -157,7 +157,8 @@ impl Platform {
         (self.sender)(command)
     }
 
-    /// Open a URL with the system's default browser.
+    /// Open a URL with the system's default browser (or the [`UrlOpener`],
+    /// when one is set).
     pub fn open_url(&self, url: impl Into<String>) {
         self.send(AppCommand::OpenUrl(url.into()));
     }
@@ -249,3 +250,9 @@ impl PlatformWindow {
         self.send(WindowCommand::SetCustomScaleFactor(custom_scale_factor));
     }
 }
+
+/// Opens the URLs of [`Platform::open_url`] in place of the system's default
+/// handler (the `open` crate, which has no Android backend). Insert it in the
+/// [`GlobalContexts`].
+#[derive(Clone)]
+pub struct UrlOpener(pub Rc<dyn Fn(&str)>);

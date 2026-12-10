@@ -1,4 +1,7 @@
-use std::time::Duration;
+use std::time::{
+    Duration,
+    Instant,
+};
 
 use freya::prelude::*;
 use freya_testing::prelude::*;
@@ -191,17 +194,26 @@ fn nested_scroll_drag_ownership() {
             });
             test.sync_and_update();
 
-            // Start a new drag outside the inner view.
+            // Start a new drag outside the inner view, across the page's axis:
+            // it stays the children's even once it turns along it (a row swipe
+            // drifting vertically must not be taken over by the list).
             let inner_before = position(&test, inner);
             let page_before = position(&test, page);
             test.press_touch((400., 450.));
             test.move_touch((370., 450.));
             assert_eq!(position(&test, inner), inner_before);
-            assert_eq!(position(&test, page).0, page_before.0);
+            assert_eq!(position(&test, page), page_before);
             test.move_touch((370., 420.));
             assert_eq!(position(&test, inner), inner_before);
-            assert_eq!(position(&test, page).1, page_before.1 + 30);
+            assert_eq!(position(&test, page), page_before);
             test.release_touch((370., 420.));
+
+            // A drag along the page's axis is the page's.
+            test.press_touch((400., 450.));
+            test.move_touch((400., 420.));
+            assert_eq!(position(&test, inner), inner_before);
+            assert_eq!(position(&test, page).1, page_before.1 + 30);
+            test.release_touch((400., 420.));
         }
     }
 }
@@ -644,23 +656,22 @@ pub fn scroll_view_drag_scrolling_release_stops() {
 
     // Drag down a small amount, then release
     test.press_touch((100., 300.));
+    let last_move = Instant::now();
     test.move_touch((100., 200.));
     test.release_touch((100., 200.));
 
-    // Scrolled 100px: all four items partially in view since content is 800px, viewport 500px
-    assert!(content[0].is_visible());
-    assert!(content[1].is_visible());
-    assert!(content[2].is_visible());
-    assert!(!content[3].is_visible());
+    // Scrolled 100px, and a fling continues it from the last move by the time
+    // since it (at most 50 ms), at under 12000 px/s (100 px in 1/120 s).
+    let released = content[0].layout().area.min_y();
+    let max_ahead = 15000. * last_move.elapsed().as_secs_f32().min(0.05) + 1.;
+    assert!(
+        (-100. - max_ahead..=-100.).contains(&released),
+        "{released} (max {max_ahead} past -100)"
+    );
 
     // Move touch further after releasing, should NOT scroll further
     test.move_touch((100., 50.));
-
-    // Visibility should remain unchanged since drag ended on release
-    assert!(content[0].is_visible());
-    assert!(content[1].is_visible());
-    assert!(content[2].is_visible());
-    assert!(!content[3].is_visible());
+    assert_eq!(content[0].layout().area.min_y(), released);
 }
 
 #[test]

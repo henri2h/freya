@@ -276,7 +276,8 @@ impl ElementExt for ParagraphElement {
             diff.insert(DiffModifies::LAYOUT);
         }
 
-        if self.layout != paragraph.layout {
+        // A new holder is only filled by a measure.
+        if self.layout != paragraph.layout || self.sk_paragraph != paragraph.sk_paragraph {
             diff.insert(DiffModifies::STYLE);
             diff.insert(DiffModifies::LAYOUT);
         }
@@ -477,9 +478,9 @@ impl ElementExt for ParagraphElement {
 
     fn render(&self, context: RenderContext) {
         let paragraph = self.sk_paragraph.0.borrow();
-        let ParagraphHolderInner { paragraph, .. } = paragraph
-            .as_ref()
-            .expect("Paragraph has not been measured yet");
+        let Some(ParagraphHolderInner { paragraph, .. }) = paragraph.as_ref() else {
+            return;
+        };
         let inner_area = context.layout_node.inner_area;
 
         let cursor_area = match self.cursor_mode {

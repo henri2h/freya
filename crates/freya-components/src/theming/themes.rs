@@ -14,6 +14,7 @@ use crate::link::LinkThemePreference;
 use crate::titlebar::TitlebarButtonThemePreference;
 use crate::{
     accordion::AccordionThemePreference,
+    bottom_sheet::BottomSheetThemePreference,
     button::{
         ButtonColorsThemePreference,
         ButtonLayoutThemePreference,
@@ -69,6 +70,7 @@ use crate::{
         macros::Preference,
     },
     tooltip::TooltipThemePreference,
+    touch_edit::EditMenuThemePreference,
     typography::TypographyThemePreference,
 };
 
@@ -526,6 +528,26 @@ fn register_base_component_themes(theme: &mut Theme) {
             max_height: Preference::Specific(Size::window_percent(90.)),
             padding: Preference::Specific(Gaps::new_all(8.)),
             spacing: Preference::Specific(4.),
+        },
+    );
+    theme.set(
+        "edit_menu",
+        EditMenuThemePreference {
+            background: Preference::Reference("surface_secondary"),
+            color: Preference::Reference("text_primary"),
+            shadow: Preference::Reference("shadow"),
+        },
+    );
+    theme.set(
+        "bottom_sheet",
+        BottomSheetThemePreference {
+            background: Preference::Reference("background"),
+            color: Preference::Reference("text_primary"),
+            backdrop: Preference::Reference("overlay"),
+            handle_color: Preference::Reference("border"),
+            shadow: Preference::Reference("shadow"),
+            corner_radius: Preference::Specific(CornerRadius::new(16., 16., 0., 0.)),
+            padding: Preference::Specific(Gaps::new(8., 0., 24., 0.)),
         },
     );
     theme.set(

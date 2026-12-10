@@ -113,6 +113,8 @@ pub struct TestingRunner {
 
     requested_focus_strategy: Rc<RefCell<Option<AccessibilityFocusStrategy>>>,
     pending_fonts: PendingFonts,
+    /// URLs passed to `Platform::open_url`, in order.
+    opened_urls: Rc<RefCell<Vec<String>>>,
 
     font_provider: TypefaceFontProvider,
     font_manager: FontMgr,
@@ -178,16 +180,17 @@ impl TestingRunner {
         font_collection.paragraph_cache_mut().turn_on(false);
 
         let pending_fonts = Rc::new(RefCell::new(Vec::new()));
+        let opened_urls = Rc::new(RefCell::new(Vec::new()));
         GlobalContexts::get().insert_context(Platform::new({
             let pending_fonts = pending_fonts.clone();
-            move |event| {
-                if let AppCommand::LoadFont {
+            let opened_urls = opened_urls.clone();
+            move |event| match event {
+                AppCommand::LoadFont {
                     font_name,
                     font_data,
-                } = event
-                {
-                    pending_fonts.borrow_mut().push((font_name, font_data));
-                }
+                } => pending_fonts.borrow_mut().push((font_name, font_data)),
+                AppCommand::OpenUrl(url) => opened_urls.borrow_mut().push(url),
+                _ => {}
             }
         }));
 
@@ -251,6 +254,7 @@ impl TestingRunner {
 
             requested_focus_strategy,
             pending_fonts,
+            opened_urls,
 
             font_provider: provider,
             font_manager,
@@ -434,6 +438,11 @@ impl TestingRunner {
             std::thread::sleep(step);
             self.ticker_sender.notify();
         }
+    }
+
+    /// The URLs the app asked to open (`Platform::open_url`), in order.
+    pub fn opened_urls(&self) -> Vec<String> {
+        self.opened_urls.borrow().clone()
     }
 
     /// Resolve the [CursorIcon] for the currently hovered nodes.

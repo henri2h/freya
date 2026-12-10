@@ -838,6 +838,16 @@ pub trait AccessibilityExt: Sized {
         self
     }
 
+    /// The app shows the soft keyboard for this text field itself (e.g. an
+    /// Android `InputConnection` of its own): Freya leaves the keyboard alone
+    /// while it's focused.
+    fn a11y_app_keyboard(mut self) -> Self {
+        self.accessibility_data_mut()
+            .builder
+            .set_class_name(crate::accessibility::ime::APP_KEYBOARD_CLASS);
+        self
+    }
+
     /// Edit the underlying `accesskit` node directly for advanced accessibility properties.
     fn a11y_builder(mut self, with: impl FnOnce(&mut accesskit::Node)) -> Self {
         with(&mut self.accessibility_data_mut().builder);

@@ -58,7 +58,7 @@ use winit::{
 };
 
 #[cfg(feature = "accessibility")]
-use crate::integration::is_ime_role;
+use crate::integration::wants_platform_keyboard;
 use crate::{
     accessibility::AccessibilityTask,
     clipboard::PendingClipboardRead,
@@ -548,7 +548,9 @@ impl WinitRenderer {
             }
             RendererMessage::App(RendererAppMessage::Command(event)) => match event {
                 AppCommand::OpenUrl(url) => {
-                    if let Err(error) = open::that_detached(&url) {
+                    if let Some(UrlOpener(open)) = self.global_contexts.try_get_context() {
+                        open(&url);
+                    } else if let Err(error) = open::that_detached(&url) {
                         tracing::error!(%error, %url, "Failed to launch URL opener");
                     }
                 }
@@ -1032,6 +1034,20 @@ impl WinitRenderer {
 
                     let scale_factor = app.effective_scale_factor();
                     hotpath::measure_block!("RedrawRequested", {
+                        // Input that arrived since the last update goes into
+                        // this frame. Left for `about_to_wait`, it waits behind
+                        // the frame (presenting blocks until vsync): a frame of
+                        // latency, the content trailing a moving finger.
+                        if app.event_buffer.deadline().is_some() {
+                            app.event_buffer.interval = frame_interval(app.window.as_ref());
+                            app.process_buffered_events(
+                                &mut self.font_collection,
+                                &self.font_manager,
+                                &self.fallback_fonts,
+                                &mut self.plugins,
+                                PluginHandle::new(&self.proxy),
+                            );
+                        }
                         app.measure_layout(
                             &mut self.font_collection,
                             &self.font_manager,
@@ -1151,7 +1167,7 @@ impl WinitRenderer {
                                     &app.tree,
                                     &title,
                                 );
-                                let ime_allowed = is_ime_role(focused_node.role());
+                                let ime_allowed = wants_platform_keyboard(&focused_node);
                                 app.platform
                                     .focused_accessibility_node
                                     .set_if_modified(focused_node);

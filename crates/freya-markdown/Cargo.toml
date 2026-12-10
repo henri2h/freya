@@ -15,14 +15,16 @@ categories = ["gui"]
 workspace = true
 
 [features]
-router = ["freya-components/router"]
+router = ["freya-components/router", "dep:freya-router"]
 remote-asset = ["freya-components/remote-asset"]
 code-editor = ["dep:freya-code-editor"]
 
 [dependencies]
 freya-core = { workspace = true }
 freya-components = { workspace = true }
+freya-engine = { workspace = true }
 freya-code-editor = { workspace = true, optional = true }
+freya-router = { workspace = true, optional = true }
 torin = { workspace = true }
 
 pulldown-cmark = "0.13.6"

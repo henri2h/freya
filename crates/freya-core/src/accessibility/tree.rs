@@ -476,7 +476,7 @@ impl AccessibilityTree {
             .cloned()
             .unwrap_or_default()
             .into_iter()
-            .map(|child| tree.accessibility_state.get(&child).unwrap().a11y_id)
+            .filter_map(|child| tree.accessibility_state.get(&child).map(|s| s.a11y_id))
             .collect::<Vec<_>>();
         accessibility_data.builder.set_children(children);
 
