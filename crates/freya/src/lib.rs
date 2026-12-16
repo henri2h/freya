@@ -237,6 +237,7 @@ pub mod components {
         activable::*,
         activable_context::*,
         attached::*,
+        bottom_sheet::*,
         button::*,
         cache::*,
         card::*,
@@ -295,6 +296,7 @@ pub mod components {
         },
         tile::*,
         tooltip::*,
+        touch_edit::*,
         typography::*,
     };
 }

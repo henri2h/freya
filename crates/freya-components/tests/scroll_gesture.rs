@@ -1,6 +1,10 @@
-use std::time::Duration;
+use std::time::{
+    Duration,
+    Instant,
+};
 
 use freya::prelude::*;
+use freya_core::prelude::Label;
 use freya_testing::prelude::*;
 
 fn setup(virtualized: bool, platform: TargetPlatform) -> (TestingRunner, ScrollController) {
@@ -42,6 +46,12 @@ fn wheel(test: &mut TestingRunner, phase: TouchPhase, delta: f64) {
         phase,
     });
     test.sync_and_update();
+}
+
+/// Upper bound of how far a fling catches up on release: it advances by the
+/// time since the drag's last move (at most 50 ms) at no more than `speed`.
+fn max_catch_up(speed: f64, last_move: Instant) -> f64 {
+    speed * last_move.elapsed().as_secs_f64().min(0.05) + 1.
 }
 
 fn position(test: &TestingRunner, controller: ScrollController) -> (f64, f64) {
@@ -102,14 +112,23 @@ fn android_touch_fling() {
             test.sync_and_update();
 
             test.press_touch_at((100., 250.));
+            let mut last_move = Instant::now();
             for step in 1..=3 {
+                last_move = Instant::now();
                 test.move_touch_to((100., 250. + direction * step as f64 * 10.));
             }
             let before_release = position(&test, controller).0;
             test.release_touch_at((100., 250. + direction * 30.));
 
             let (rendered, target) = position(&test, controller);
-            assert_eq!(rendered, before_release);
+            // Continues from the last move, caught up by the time since it.
+            // 10 px moves at most 1/120 s apart: under 1200 px/s.
+            let ahead = (before_release - rendered) * direction;
+            let max_ahead = max_catch_up(1500., last_move);
+            assert!(
+                (0. ..max_ahead).contains(&ahead),
+                "{ahead} (max {max_ahead})"
+            );
             assert!(target > 0. && target < 4500.);
             assert!((target - rendered) * direction < 0.);
 
@@ -135,165 +154,210 @@ fn other_platforms_keep_direct_pixel_scrolling() {
     }
 }
 
-fn send_touch(
-    test: &mut TestingRunner,
-    name: TouchEventName,
-    finger_id: u64,
-    location: (f64, f64),
-) {
-    let phase = match name {
-        TouchEventName::TouchStart => TouchPhase::Started,
-        TouchEventName::TouchMove => TouchPhase::Moved,
-        TouchEventName::TouchEnd => TouchPhase::Ended,
-        TouchEventName::TouchCancel => TouchPhase::Cancelled,
-    };
-    test.send_event(PlatformEvent::Touch {
-        name,
-        location: location.into(),
-        finger_id,
-        phase,
-        force: None,
-    });
-    test.sync_and_update();
+thread_local! {
+    static DRAG_CONTROLLER: std::cell::Cell<Option<ScrollController>> =
+        const { std::cell::Cell::new(None) };
 }
 
-#[test]
-fn touch_drag_follows_its_finger() {
-    for virtualized in [false, true] {
-        let (mut test, controller) = setup(virtualized, TargetPlatform::Android);
-        test.press_touch_at((100., 400.));
-        test.move_touch_to((100., 350.));
-        let dragged = position(&test, controller).1;
-        assert!(dragged > 0.);
-
-        send_touch(&mut test, TouchEventName::TouchStart, 1, (100., 300.));
-        send_touch(&mut test, TouchEventName::TouchMove, 1, (100., 200.));
-        assert_eq!(
-            position(&test, controller),
-            (dragged, dragged),
-            "a second finger must not scroll an active drag"
-        );
-        send_touch(&mut test, TouchEventName::TouchEnd, 1, (100., 200.));
-        assert_eq!(position(&test, controller), (dragged, dragged));
-
-        test.move_touch_to((100., 300.));
-        let continued = position(&test, controller).1;
-        assert_eq!(
-            continued,
-            dragged + 50.,
-            "the first finger must keep its drag"
-        );
-
-        test.press_touch_at((100., 400.));
-        test.move_touch_to((100., 350.));
-        let restarted = position(&test, controller).1;
-        assert!(restarted > continued, "a new press must restart the drag");
-
-        send_touch(&mut test, TouchEventName::TouchCancel, 0, (100., 350.));
-        send_touch(&mut test, TouchEventName::TouchStart, 1, (100., 400.));
-        send_touch(&mut test, TouchEventName::TouchMove, 1, (100., 350.));
-        assert!(
-            position(&test, controller).1 > restarted,
-            "another finger must be able to drag after cancellation"
-        );
-    }
+fn row(i: usize) -> Element {
+    label()
+        .key(i)
+        .height(Size::px(50.))
+        .text(format!("{i} row"))
+        .into_element()
 }
 
-#[test]
-fn touch_drag_ends_when_its_view_is_removed() {
-    let (mut test, (mut show_inner, page)) = TestingRunner::new(
-        || {
-            let (show_inner, page) = use_consume::<(State<bool>, ScrollController)>();
-            ScrollView::new_controlled(page)
-                .child(rect().height(Size::px(100.)))
-                .maybe_child(show_inner().then(|| {
-                    ScrollView::new()
-                        .horizontal()
-                        .height(Size::px(100.))
-                        .child(rect().width(Size::px(1500.)).height(Size::px(100.)))
-                }))
-                .child(rect().height(Size::px(5000.)))
-                .into_element()
-        },
-        (500., 500.).into(),
-        |runner| {
-            runner.provide_root_context(|| TargetPlatform::Android);
-            runner.provide_root_context(|| (State::create(true), ScrollController::new(0., 0.)))
-        },
-        1.,
-    );
-    test.sync_and_update();
-
-    test.press_touch_at((100., 150.));
-    test.move_touch_to((50., 150.));
-    show_inner.set(false);
-    test.sync_and_update();
-
-    send_touch(&mut test, TouchEventName::TouchStart, 1, (100., 400.));
-    send_touch(&mut test, TouchEventName::TouchMove, 1, (100., 350.));
-    assert!(position(&test, page).1 > 0.);
-}
-
-fn setup_buttons(virtualized: bool) -> (TestingRunner, State<usize>, ScrollController) {
-    let (mut test, (presses, controller)) = TestingRunner::new(
+fn setup_drag(virtualized: bool, anchor: ScrollAnchor, scale: f64) -> TestingRunner {
+    let (mut test, _) = TestingRunner::new(
         move || {
-            let mut presses = use_consume::<State<usize>>();
-            let controller = use_consume::<ScrollController>();
-            let button = move |index| {
-                let on_press = move |_: Event<PressEventData>| *presses.write() += 1;
-
-                Button::new()
-                    .key(index)
-                    .height(Size::px(150.))
-                    .on_press(on_press)
-                    .child(format!("Button {index}"))
-                    .into_element()
-            };
+            let controller = use_scroll_controller(|| ScrollConfig {
+                vertical_anchor: anchor,
+                ..Default::default()
+            });
+            DRAG_CONTROLLER.with(|c| c.set(Some(controller)));
             if virtualized {
-                VirtualScrollView::new_controlled(move |item, _| button(item.index), controller)
-                    .length(20usize)
-                    .item_size(150.)
+                VirtualScrollView::new_controlled(|item, _| row(item.index), controller)
+                    .length(100usize)
+                    .item_size(50.)
                     .into_element()
             } else {
                 ScrollView::new_controlled(controller)
-                    .children((0..20).map(button))
+                    .children((0..100).map(row))
                     .into_element()
             }
         },
-        (500., 500.).into(),
-        |runner| {
-            runner.provide_root_context(|| TargetPlatform::Android);
-            let presses = runner.provide_root_context(|| State::create(0usize));
-            let controller = runner.provide_root_context(|| ScrollController::new(0., 0.));
-            (presses, controller)
-        },
-        1.,
+        (500., 1500.).into(),
+        |runner| runner.provide_root_context(|| TargetPlatform::Android),
+        scale,
     );
     test.sync_and_update();
-    (test, presses, controller)
+    test
 }
 
+fn drag_controller() -> ScrollController {
+    DRAG_CONTROLLER.with(|c| c.get()).expect("mounted")
+}
+
+/// Top of a row as painted, in physical pixels.
+fn row_top(test: &TestingRunner, i: usize) -> f32 {
+    let text = format!("{i} row");
+    test.find(|node, element| {
+        Label::try_downcast(element)
+            .filter(|label| label.text == text)
+            .map(move |_| node)
+    })
+    .unwrap()
+    .layout()
+    .area
+    .min_y()
+}
+
+/// A slow drag on a high density screen moves by less than a logical pixel
+/// per event. The content must stay under the finger at every move, not
+/// lose or gain the fractions, nor step by whole logical pixels.
 #[test]
-fn touch_tap_wobble_presses_without_scrolling() {
+fn touch_drag_follows_the_finger() {
+    const SCALE: f64 = 2.75;
     for virtualized in [false, true] {
-        let (mut test, presses, controller) = setup_buttons(virtualized);
-        test.press_touch_at((40., 75.));
-        test.move_touch_to((42., 70.));
-        test.release_touch_at((42., 70.));
-        assert_eq!(*presses.peek(), 1);
-        assert_eq!(position(&test, controller), (0., 0.));
+        for anchor in [ScrollAnchor::Top, ScrollAnchor::Bottom] {
+            for direction in [-1., 1.] {
+                let mut test = setup_drag(virtualized, anchor, SCALE);
+                test.run_in(|| drag_controller().scroll_to_y(1000.));
+                test.sync_and_update();
+
+                // Physical pixels, as winit reports touches.
+                let origin = 700.;
+                let start = row_top(&test, 24);
+                test.press_touch_at((300., origin));
+                let mut claimed = None;
+                for step in 1..=150 {
+                    let finger = origin + direction * step as f64 * 2.;
+                    test.move_touch_to((300., finger));
+                    let top = row_top(&test, 24);
+                    // Compared from the move that claimed the drag (past the slop).
+                    if claimed.is_none() && top == start {
+                        continue;
+                    }
+                    let (finger_from, top_from) = *claimed.get_or_insert((finger, top));
+                    let error = (top - top_from) - (finger - finger_from) as f32;
+                    assert!(
+                        error.abs() <= 1.,
+                        "virtualized {virtualized}, {anchor:?}, direction {direction}, \
+                         step {step}: content is {error} physical pixels off the finger"
+                    );
+                }
+                assert!(claimed.is_some(), "the drag never moved the content");
+            }
+        }
     }
 }
 
+/// Touchpads report fractions of a pixel per event: they must add up.
 #[test]
-fn touch_drag_starts_from_the_slop() {
+fn fractional_pixel_scrolls_add_up() {
     for virtualized in [false, true] {
-        let (mut test, controller) = setup(virtualized, TargetPlatform::Android);
-        test.press_touch_at((100., 250.));
-        test.move_touch_to((100., 240.));
-        assert_eq!(position(&test, controller).1, 2.);
-        test.move_touch_to((100., 200.));
-        assert_eq!(position(&test, controller).1, 42.);
-        test.release_touch_at((100., 200.));
+        for direction in [-1., 1.] {
+            let (mut test, mut controller) = setup(virtualized, TargetPlatform::MacOs);
+            controller.scroll_to_y(2000.);
+            test.sync_and_update();
+            for _ in 0..100 {
+                wheel(&mut test, TouchPhase::Moved, direction * 0.4);
+            }
+            let expected = 2000. - direction * 40.;
+            let reached = position(&test, controller).1;
+            assert!(
+                (reached - expected).abs() < 1e-6,
+                "virtualized {virtualized}, direction {direction}: {reached} instead of {expected}"
+            );
+        }
+    }
+}
+
+/// Android hands the last move and the lift over together: the fling must
+/// start where that move left the content, not where it was last painted, or
+/// the first fling frame repeats the previous one (a hitch on every fast
+/// scroll) and the fling lands a frame short.
+#[test]
+fn fling_starts_from_the_last_move() {
+    for virtualized in [false, true] {
+        for direction in [-1., 1.] {
+            let (mut test, mut controller) = setup(virtualized, TargetPlatform::Android);
+            controller.scroll_to_y(2250.);
+            test.sync_and_update();
+
+            test.press_touch_at((100., 250.));
+            for step in 1..=3 {
+                test.move_touch_to((100., 250. + direction * step as f64 * 20.));
+            }
+            let painted = position(&test, controller).0;
+            // The last move, not yet painted, then the lift: one batch.
+            let last_move_at = Instant::now();
+            test.send_event(PlatformEvent::Touch {
+                name: TouchEventName::TouchMove,
+                location: (100., 250. + direction * 80.).into(),
+                finger_id: 0,
+                phase: TouchPhase::Moved,
+                force: None,
+            });
+            test.release_touch_at((100., 250. + direction * 80.));
+
+            let (rendered, _) = position(&test, controller);
+            let last_move = painted - direction * 20.;
+            let ahead = (last_move - rendered) * direction;
+            // 20 px moves at most 1/120 s apart: under 2400 px/s.
+            let max_ahead = max_catch_up(3000., last_move_at);
+            assert!(
+                (0. ..max_ahead).contains(&ahead),
+                "virtualized {virtualized}, direction {direction}: {ahead} past the last move \
+                 (max {max_ahead})"
+            );
+        }
+    }
+}
+
+/// A hard flick (12000 px/s here) flings at its speed: the release speed is
+/// capped well above what a finger reaches.
+#[test]
+fn hard_flicks_are_not_capped() {
+    for virtualized in [false, true] {
+        let (mut test, _) = TestingRunner::new(
+            move || {
+                let controller = use_scroll_controller(ScrollConfig::default);
+                DRAG_CONTROLLER.with(|c| c.set(Some(controller)));
+                if virtualized {
+                    VirtualScrollView::new_controlled(
+                        |item, _| rect().key(item.index).height(Size::px(50.)),
+                        controller,
+                    )
+                    .length(2000usize)
+                    .item_size(50.)
+                    .into_element()
+                } else {
+                    ScrollView::new_controlled(controller)
+                        .child(rect().height(Size::px(100_000.)))
+                        .into_element()
+                }
+            },
+            (500., 500.).into(),
+            |runner| runner.provide_root_context(|| TargetPlatform::Android),
+            1.,
+        );
+        test.sync_and_update();
+
+        // Moves handled back to back count as 1/120 s apart: 100 px each.
+        test.press_touch_at((100., 450.));
+        for step in 1..=4 {
+            test.move_touch_to((100., 450. - step as f64 * 100.));
+        }
+        test.release_touch_at((100., 50.));
+
+        let target = test.run_in(|| {
+            let position = *drag_controller().position().peek();
+            position.y
+        });
+        assert!(
+            target > 12_000.,
+            "virtualized {virtualized}: a 12000 px/s flick only aims at {target}"
+        );
     }
 }

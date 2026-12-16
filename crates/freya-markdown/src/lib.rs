@@ -99,9 +99,9 @@ fn markdown_theme_preference() -> MarkdownViewerThemePreference {
 /// Renders markdown content with support for:
 /// - Headings (h1-h6)
 /// - Paragraphs
-/// - Bold and italic text
+/// - Bold, italic, ~~struck~~ and <u>underlined</u> text
 /// - Code (inline and blocks)
-/// - Lists (ordered and unordered)
+/// - Lists (ordered, unordered and task lists)
 /// - Tables
 /// - Images
 /// - Links
@@ -128,6 +128,7 @@ pub struct MarkdownViewer {
     key: DiffKey,
     pub(crate) theme: Option<MarkdownViewerThemePartial>,
     inline_element: Option<Callback<String, Option<Element>>>,
+    selectable: bool,
     code_editor_font_family: Cow<'static, str>,
     #[cfg(feature = "code-editor")]
     language_resolver: Option<code_editor::LanguageResolver>,
@@ -141,6 +142,7 @@ impl MarkdownViewer {
             key: DiffKey::None,
             theme: None,
             inline_element: None,
+            selectable: true,
             code_editor_font_family: default_monospace_fonts()[0].clone(),
             #[cfg(feature = "code-editor")]
             language_resolver: None,
@@ -167,6 +169,13 @@ impl MarkdownViewer {
         self.inline_element = Some(Callback::new(move |html| {
             handler.call(html).map(IntoElement::into_element)
         }));
+        self
+    }
+
+    /// Whether the text can be selected (the default). Unselectable text is plain paragraphs:
+    /// lighter, and a press on it reaches the elements around it; its links open on a press.
+    pub fn selectable(mut self, selectable: bool) -> Self {
+        self.selectable = selectable;
         self
     }
 
@@ -275,6 +284,10 @@ struct TextSpan {
     bold: bool,
     italic: bool,
     code: bool,
+    /// `~~struck~~`.
+    strike: bool,
+    /// `<u>underlined</u>` (markdown has no syntax of its own for it).
+    underline: bool,
 }
 
 impl TextSpan {
@@ -284,13 +297,23 @@ impl TextSpan {
             bold: false,
             italic: false,
             code: false,
+            strike: false,
+            underline: false,
         }
     }
+}
+
+/// `<u>` (or `</u>` when `closing`), any case, spaces allowed.
+fn is_underline_tag(html: &str, closing: bool) -> bool {
+    let tag: String = html.chars().filter(|c| !c.is_whitespace()).collect();
+    tag.eq_ignore_ascii_case(if closing { "</u>" } else { "<u>" })
 }
 
 fn parse_markdown(content: &str) -> Vec<MarkdownElement> {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TASKLISTS);
 
     let parser = Parser::new_ext(content, options);
     let mut elements = Vec::new();
@@ -325,6 +348,8 @@ fn parse_markdown(content: &str) -> Vec<MarkdownElement> {
 
     let mut bold = false;
     let mut italic = false;
+    let mut strike = false;
+    let mut underline = false;
 
     for event in parser {
         match event {
@@ -373,6 +398,7 @@ fn parse_markdown(content: &str) -> Vec<MarkdownElement> {
                 }
                 Tag::Strong => bold = true,
                 Tag::Emphasis => italic = true,
+                Tag::Strikethrough => strike = true,
                 Tag::BlockQuote(_) => {
                     in_blockquote = true;
                     blockquote_content.clear();
@@ -454,6 +480,7 @@ fn parse_markdown(content: &str) -> Vec<MarkdownElement> {
                 }
                 TagEnd::Strong => bold = false,
                 TagEnd::Emphasis => italic = false,
+                TagEnd::Strikethrough => strike = false,
                 TagEnd::BlockQuote(_) => {
                     in_blockquote = false;
                     elements.push(MarkdownElement::Blockquote {
@@ -507,20 +534,20 @@ fn parse_markdown(content: &str) -> Vec<MarkdownElement> {
                         if in_blockquote {
                             blockquote_content.push(Inline::Link {
                                 url,
-                                title,
+                                title: title.clone(),
                                 content,
                             });
                         } else if let Some(item) = item_stack.last_mut() {
                             item.content.push(Inline::Link {
                                 url,
-                                title,
+                                title: title.clone(),
                                 content,
                             });
                         } else if in_paragraph {
                             current_content.extend(current_spans.drain(..).map(Inline::Span));
                             current_content.push(Inline::Link {
                                 url,
-                                title,
+                                title: title.clone(),
                                 content,
                             });
                         } else {
@@ -545,6 +572,8 @@ fn parse_markdown(content: &str) -> Vec<MarkdownElement> {
                         bold,
                         italic,
                         code: false,
+                        strike,
+                        underline,
                     };
                     current_cell_spans.push(span);
                 } else {
@@ -553,6 +582,8 @@ fn parse_markdown(content: &str) -> Vec<MarkdownElement> {
                         bold,
                         italic,
                         code: false,
+                        strike,
+                        underline,
                     };
                     if in_link {
                         link_content.push(Inline::Span(span));
@@ -577,6 +608,8 @@ fn parse_markdown(content: &str) -> Vec<MarkdownElement> {
                     bold,
                     italic,
                     code: true,
+                    strike,
+                    underline,
                 };
                 if in_table_cell {
                     current_cell_spans.push(span);
@@ -601,6 +634,16 @@ fn parse_markdown(content: &str) -> Vec<MarkdownElement> {
                 } else if in_blockquote {
                     blockquote_content.push(Inline::Span(span));
                 } else if let Some(item) = item_stack.last_mut() {
+                    item.content.push(Inline::Span(span));
+                } else {
+                    current_spans.push(span);
+                }
+            }
+            Event::InlineHtml(html) if is_underline_tag(&html, false) => underline = true,
+            Event::InlineHtml(html) if is_underline_tag(&html, true) => underline = false,
+            Event::TaskListMarker(checked) => {
+                let span = TextSpan::new(if checked { "☑ " } else { "☐ " });
+                if let Some(item) = item_stack.last_mut() {
                     item.content.push(Inline::Span(span));
                 } else {
                     current_spans.push(span);
@@ -631,6 +674,12 @@ fn styled_span(span: &TextSpan, text_color: Color, code_color: Color) -> Span<'s
     if span.italic {
         styled = styled.font_slant(FontSlant::Italic);
     }
+    // One decoration per span: struck wins.
+    if span.strike {
+        styled = styled.text_decoration(TextDecoration::LineThrough);
+    } else if span.underline {
+        styled = styled.text_decoration(TextDecoration::Underline);
+    }
     if span.code {
         styled.ui_monospace_font().color(code_color)
     } else {
@@ -638,16 +687,69 @@ fn styled_span(span: &TextSpan, text_color: Color, code_color: Color) -> Span<'s
     }
 }
 
+/// A run of text: plain, or selectable (each [SelectableText] holds an editor).
+enum Text {
+    Plain(Paragraph),
+    Selectable(SelectableText),
+}
+
+impl Text {
+    fn new(selectable: bool, font_size: f32) -> Self {
+        if selectable {
+            Self::Selectable(SelectableText::new().font_size(font_size))
+        } else {
+            Self::Plain(paragraph().font_size(font_size))
+        }
+    }
+
+    fn span(self, span: impl Into<Span<'static>>) -> Self {
+        match self {
+            Self::Plain(text) => Self::Plain(text.span(span)),
+            Self::Selectable(text) => Self::Selectable(text.span(span)),
+        }
+    }
+}
+
+impl KeyExt for Text {
+    fn key_mut(&mut self) -> &mut DiffKey {
+        match self {
+            Self::Plain(text) => text.key_mut(),
+            Self::Selectable(text) => text.key_mut(),
+        }
+    }
+}
+
+impl TextStyleExt for Text {
+    fn text_style_data_mut(&mut self) -> &mut TextStyleData {
+        match self {
+            Self::Plain(text) => text.text_style_data_mut(),
+            Self::Selectable(text) => text.text_style_data_mut(),
+        }
+    }
+}
+
+impl From<Text> for Element {
+    fn from(text: Text) -> Self {
+        match text {
+            Text::Plain(text) => text.into(),
+            Text::Selectable(text) => text.into(),
+        }
+    }
+}
+
+/// Render text spans as a paragraph element.
 fn render_spans(
     spans: &[TextSpan],
     base_font_size: f32,
     text_color: Color,
     code_color: Color,
-) -> SelectableText {
-    spans.iter().fold(
-        SelectableText::new().font_size(base_font_size),
-        |text, span| text.span(styled_span(span, text_color, code_color)),
-    )
+    selectable: bool,
+) -> Text {
+    spans
+        .iter()
+        .fold(Text::new(selectable, base_font_size), |text, span| {
+            text.span(styled_span(span, text_color, code_color))
+        })
 }
 
 /// Render a list and, recursively, the lists nested under its items.
@@ -655,6 +757,7 @@ fn render_list(
     list: &List,
     theme: &MarkdownViewerTheme,
     inline_element: Option<&Callback<String, Option<Element>>>,
+    selectable: bool,
 ) -> Rect {
     rect()
         .vertical()
@@ -686,12 +789,11 @@ fn render_list(
                             theme.color_link,
                             theme.color_code,
                             inline_element,
+                            selectable,
                         ))
-                        .children(
-                            item.nested_lists
-                                .iter()
-                                .map(|nested_list| render_list(nested_list, theme, inline_element)),
-                        ),
+                        .children(item.nested_lists.iter().map(|nested_list| {
+                            render_list(nested_list, theme, inline_element, selectable)
+                        })),
                 )
         }))
 }
@@ -727,7 +829,10 @@ fn render_link(
     let content = content.iter().fold(
         paragraph().font_size(font_size),
         |paragraph, item| match item {
-            Inline::Span(span) => paragraph.span(styled_span(span, link_color, code_color)),
+            Inline::Span(span) => paragraph.span(
+                styled_span(span, link_color, code_color)
+                    .text_decoration(TextDecoration::Underline),
+            ),
             Inline::Image { url, alt } => match render_image(url, alt) {
                 Ok(image) => paragraph.child(image),
                 Err(fallback) => paragraph.span(Span::new(fallback).color(link_color)),
@@ -748,7 +853,18 @@ fn render_content(
     link_color: Color,
     code_color: Color,
     inline_element: Option<&Callback<String, Option<Element>>>,
-) -> SelectableText {
+    selectable: bool,
+) -> Text {
+    if !selectable {
+        return Text::Plain(render_plain_content(
+            content,
+            base_font_size,
+            text_color,
+            link_color,
+            code_color,
+            inline_element,
+        ));
+    }
     let mut result = SelectableText::new().font_size(base_font_size);
     for item in content {
         result = match item {
@@ -787,7 +903,132 @@ fn render_content(
             }),
         };
     }
+    Text::Selectable(result)
+}
+
+/// [render_content] for text that isn't selectable.
+///
+/// A link's text is spans of the paragraph itself, underlined, so it wraps with the text around
+/// it (an inline element only gets the width the text leaves it, none in a paragraph sized to
+/// its content); a press on the paragraph opens the link under it.
+fn render_plain_content(
+    content: &[Inline],
+    base_font_size: f32,
+    text_color: Color,
+    link_color: Color,
+    code_color: Color,
+    inline_element: Option<&Callback<String, Option<Element>>>,
+) -> Paragraph {
+    let mut result = paragraph().font_size(base_font_size);
+    // Ranges as Skia indexes the text: UTF-16 units, one per inline element.
+    let mut links: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let len = std::cell::Cell::new(0);
+    let push = |result: Paragraph, item: &Inline, color: Color, underline: bool| match item {
+        Inline::Span(span) => {
+            len.set(len.get() + span.text.encode_utf16().count());
+            let styled = styled_span(span, color, code_color);
+            result.span(if underline {
+                styled.text_decoration(TextDecoration::Underline)
+            } else {
+                styled
+            })
+        }
+        Inline::Image { url, alt } => match render_image(url, alt) {
+            Ok(image) => {
+                len.set(len.get() + 1);
+                result.child(image)
+            }
+            Err(fallback) => {
+                len.set(len.get() + fallback.encode_utf16().count());
+                result.span(Span::new(fallback).color(text_color))
+            }
+        },
+        Inline::Html(raw) => match inline_element.and_then(|handler| handler.call(raw.clone())) {
+            Some(element) => {
+                len.set(len.get() + 1);
+                result.child(element)
+            }
+            None => {
+                len.set(len.get() + raw.encode_utf16().count());
+                result.span(Span::new(raw.clone()).color(color))
+            }
+        },
+        Inline::Link { .. } => result,
+    };
+    for item in content {
+        result = match item {
+            Inline::Link { url, content, .. } => {
+                let start = len.get();
+                for inner in content {
+                    result = push(result, inner, link_color, true);
+                }
+                links.push((start..len.get(), url.clone()));
+                result
+            }
+            item => push(result, item, text_color, false),
+        };
+    }
+    if links.is_empty() {
+        return result;
+    }
+    let holder = ParagraphHolder::default();
     result
+        .holder(holder.clone())
+        .on_press(move |e: freya_core::prelude::Event<PressEventData>| {
+            let location = match &*e {
+                PressEventData::Mouse(mouse) => mouse.element_location,
+                PressEventData::Touch(touch) => touch.element_location,
+                _ => return,
+            };
+            let location = holder.visible_location(location);
+            let url = {
+                let inner = holder.0.borrow();
+                let Some(inner) = inner.as_ref() else {
+                    return;
+                };
+                let (x, y) = (location * inner.scale_factor).to_tuple();
+                let (x, y) = (x as f32, y as f32);
+                links.iter().find_map(|(range, url)| {
+                    inner
+                        .paragraph
+                        .get_rects_for_range(
+                            range.clone(),
+                            freya_engine::prelude::RectHeightStyle::Max,
+                            freya_engine::prelude::RectWidthStyle::Tight,
+                        )
+                        .iter()
+                        .any(|r| {
+                            (r.rect.left..=r.rect.right).contains(&x)
+                                && (r.rect.top..=r.rect.bottom).contains(&y)
+                        })
+                        .then(|| url.clone())
+                })
+            };
+            if let Some(url) = url {
+                e.stop_propagation();
+                open_link(url);
+            }
+        })
+}
+
+/// Opens a link's URL: in the browser, or (with the router) the route it names.
+fn open_link(url: String) {
+    #[cfg(feature = "router")]
+    {
+        use freya_router::prelude::{
+            NavigationTarget,
+            RouterContext,
+        };
+        let target: NavigationTarget = url.as_str().into();
+        match target {
+            NavigationTarget::External(url) => Platform::get().open_url(url),
+            to => {
+                RouterContext::get().push(to);
+            }
+        }
+    }
+    #[cfg(not(feature = "router"))]
+    Platform::get().open_url(url);
 }
 
 impl Component for MarkdownViewer {
@@ -821,6 +1062,7 @@ impl Component for MarkdownViewer {
             ..
         } = theme;
 
+        let selectable = self.selectable;
         let mut container = rect().vertical().layout(self.layout.clone()).spacing(12.);
 
         for (idx, element) in elements.into_iter().enumerate() {
@@ -834,7 +1076,7 @@ impl Component for MarkdownViewer {
                         HeadingLevel::H5 => heading_h5,
                         HeadingLevel::H6 => heading_h6,
                     };
-                    render_spans(&spans, font_size, color, color_code)
+                    render_spans(&spans, font_size, color, color_code, selectable)
                         .font_weight(FontWeight::BOLD)
                         .key(idx)
                         .into()
@@ -846,6 +1088,7 @@ impl Component for MarkdownViewer {
                     color_link,
                     color_code,
                     self.inline_element.as_ref(),
+                    selectable,
                 )
                 .key(idx)
                 .into(),
@@ -875,7 +1118,7 @@ impl Component for MarkdownViewer {
                         .corner_radius(6.)
                         .padding(theme.code_block_padding)
                         .child(
-                            SelectableText::new()
+                            Text::new(selectable, code_font_size)
                                 .span(code)
                                 .font_family(self.code_editor_font_family.clone())
                                 .font_size(code_font_size)
@@ -886,7 +1129,7 @@ impl Component for MarkdownViewer {
                     element
                 }
                 MarkdownElement::List(list) => {
-                    render_list(&list, &theme, self.inline_element.as_ref())
+                    render_list(&list, &theme, self.inline_element.as_ref(), selectable)
                         .key(idx)
                         .into()
                 }
@@ -894,7 +1137,10 @@ impl Component for MarkdownViewer {
                     .key(idx)
                     .child(match render_image(&url, &alt) {
                         Ok(image) => image,
-                        Err(fallback) => SelectableText::new().color(color).span(fallback).into(),
+                        Err(fallback) => Text::new(selectable, paragraph_size)
+                            .color(color)
+                            .span(fallback)
+                            .into(),
                     })
                     .into(),
                 #[cfg(feature = "router")]
@@ -913,6 +1159,7 @@ impl Component for MarkdownViewer {
                     color_link,
                     color_code,
                     self.inline_element.as_ref(),
+                    selectable,
                 )
                 .key(idx)
                 .into(),
@@ -935,6 +1182,7 @@ impl Component for MarkdownViewer {
                             color_link,
                             color_code,
                             self.inline_element.as_ref(),
+                            selectable,
                         )
                         .font_slant(FontSlant::Italic),
                     )
@@ -947,7 +1195,7 @@ impl Component for MarkdownViewer {
                     .into(),
                 MarkdownElement::Table { headers, rows } => {
                     let header_row = TableRow::new().children(headers.iter().map(|header_spans| {
-                        render_spans(header_spans, table_font_size, color, color_code)
+                        render_spans(header_spans, table_font_size, color, color_code, selectable)
                             .font_weight(FontWeight::BOLD)
                     }));
 
@@ -955,7 +1203,13 @@ impl Component for MarkdownViewer {
                         TableRow::new()
                             .key(row_idx)
                             .children(row.iter().map(|cell_spans| {
-                                render_spans(cell_spans, table_font_size, color, color_code)
+                                render_spans(
+                                    cell_spans,
+                                    table_font_size,
+                                    color,
+                                    color_code,
+                                    selectable,
+                                )
                             }))
                     });
 

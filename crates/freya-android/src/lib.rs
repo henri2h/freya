@@ -23,6 +23,7 @@ use crate::window_insets::WindowInsets;
 
 mod font_size;
 mod status_bar;
+mod url;
 mod window_insets;
 
 /// Extension trait for [`Platform`] providing Android-specific APIs.
@@ -125,6 +126,15 @@ impl FreyaPlugin for AndroidPlugin {
         match event {
             PluginEvent::RunnerCreated { runner } => {
                 GlobalContexts::get().insert_context(self.app.clone());
+                // `open` has no Android backend: links open through an intent.
+                let app = self.app.clone();
+                GlobalContexts::get().insert_context(UrlOpener(std::rc::Rc::new(
+                    move |link: &str| {
+                        if let Err(err) = url::open_url(&app, link) {
+                            tracing::error!("Failed to open URL: {err:?}");
+                        }
+                    },
+                )));
                 self.insets =
                     Some(runner.provide_root_context(|| State::create(WindowInsets::default())));
                 self.refresh_insets();

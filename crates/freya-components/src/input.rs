@@ -27,6 +27,7 @@ use torin::{
         Content,
         Direction,
         Point2D,
+        Position,
         Vector2D,
     },
     size::Size,
@@ -46,6 +47,11 @@ use crate::{
         ScrollConfig,
         ScrollView,
         use_scroll_controller,
+    },
+    touch_edit::{
+        EditAction,
+        EditMenu,
+        use_touch_edit,
     },
 };
 
@@ -399,6 +405,10 @@ impl Component for Input {
             InputValue::Editor(editor) => (*editor, None),
         };
         let mut is_dragging = use_state(|| false);
+        // Touch editing: long press, edit menu (cut / copy / paste / select all).
+        let touch = use_touch_edit();
+        // A press on the edit menu: not a press outside, which unfocuses.
+        let mut menu_pressed = use_state(|| false);
 
         let theme_colors = match self.style_variant {
             InputStyleVariant::Normal => {
@@ -599,6 +609,7 @@ impl Component for Input {
         });
 
         let keyboard_edit = process_edit.clone();
+        let touch_edit_action = process_edit.clone();
         let on_key_down = move |e: Event<KeyboardEventData>| {
             let key = e.key.clone();
             let modifiers = e.modifiers;
@@ -621,6 +632,7 @@ impl Component for Input {
                 }
                 // On change
                 _ => {
+                    touch.show_menu(false);
                     keyboard_edit.call((key, modifiers));
                 }
             }
@@ -712,6 +724,13 @@ impl Component for Input {
         };
 
         let on_global_pointer_move = move |e: Event<PointerEventData>| {
+            if let PointerEventData::Touch(t) = &*e {
+                touch.touch_move(editable, t.global_location);
+                if touch.is_dragging() {
+                    follow_cursor();
+                    return;
+                }
+            }
             if a11y_id.is_focused() && *is_dragging.read() {
                 let text_area = area.read().to_f64();
                 let location = (e.global_location() - text_area.min()).to_point();
@@ -734,7 +753,14 @@ impl Component for Input {
             }
         };
 
-        let on_global_pointer_up = move |_: Event<PointerEventData>| {
+        let on_global_pointer_up = move |e: Event<PointerEventData>| {
+            if matches!(*e, PointerEventData::Touch(_)) {
+                touch.touch_end(editable);
+            }
+            if *menu_pressed.peek() {
+                menu_pressed.set(false);
+                return;
+            }
             match *status.read() {
                 InputStatus::Idle if a11y_id.is_focused() => {
                     editable.process_event(EditableEvent::Release);
@@ -831,6 +857,32 @@ impl Component for Input {
             _ => AccessibilityRole::TextInput,
         };
 
+        let edit_menu =
+            (self.enabled && focus().is_focused() && touch.is_menu_shown()).then(|| {
+                let has_selection = editable.editor().read().has_any_selection();
+                let on_action = move |action: EditAction| {
+                    touch_edit_action.call((action.key(), Modifiers::ctrl_or_meta()));
+                    // Select all keeps the menu up, to copy or cut next.
+                    touch.show_menu(action == EditAction::SelectAll);
+                };
+                // Global, above the field: sized by its own content, not the field's width.
+                let field = area.read();
+                rect()
+                    .position(
+                        Position::new_global()
+                            .top(field.min_y() - padding.top() - 48.)
+                            .left(field.min_x() - padding.left()),
+                    )
+                    .layer(Layer::Overlay)
+                    // Room to lay out on one line (an absolute child would get the
+                    // field's width); the empty part takes no events.
+                    .width(Size::window_percent(100.))
+                    .child(
+                        EditMenu::new(EditAction::available(has_selection, !is_masked), on_action)
+                            .on_press_start(move |_| menu_pressed.set(true)),
+                    )
+            });
+
         rect()
             .font_size(theme_layout.font_size)
             .a11y_id(a11y_id)
@@ -869,6 +921,7 @@ impl Component for Input {
             .background(background.mul_if(!self.enabled, 0.85))
             .border(border)
             .corner_radius(theme_layout.corner_radius)
+            .maybe_child(edit_menu)
             .content(Content::Flex)
             .direction(Direction::Horizontal)
             .cross_align(Alignment::center())
@@ -898,7 +951,36 @@ impl Component for Input {
                             .on_sized(on_paragraph_sized)
                             .min_width(Size::percent(100.))
                             .maybe(self.multiline, |el| el.max_width(Size::percent(100.)))
-                            .maybe(self.enabled, |el| el.on_focus_press(on_focus_press))
+                            .maybe(self.enabled, |el| {
+                                el.on_focus_press(on_focus_press)
+                                    .on_touch_start(move |e: Event<TouchEventData>| {
+                                        touch.over(
+                                            &holder.read(),
+                                            EditorLine::SingleParagraph,
+                                            &e,
+                                        );
+                                        touch.touch_start(
+                                            e.global_location,
+                                            editable,
+                                            Some(scroll_controller),
+                                            || {},
+                                        )
+                                    })
+                                    .on_touch_end(move |_: Event<TouchEventData>| {
+                                        touch.touch_end(editable)
+                                    })
+                                    .on_touch_move(move |e: Event<TouchEventData>| {
+                                        touch.over(
+                                            &holder.read(),
+                                            EditorLine::SingleParagraph,
+                                            &e,
+                                        );
+                                        if touch.is_dragging() {
+                                            // The finger drives the caret or selection now.
+                                            is_dragging.set_if_modified(false);
+                                        }
+                                    })
+                            })
                             .padding(theme_layout.padding)
                             .cursor_index(cursor_index)
                             .cursor_color(cursor_color)

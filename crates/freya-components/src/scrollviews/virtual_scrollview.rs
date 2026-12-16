@@ -30,6 +30,8 @@ use crate::scrollviews::{
         handle_key_event,
         is_at_scroll_end,
         is_scrollbar_visible,
+        overscroll_stretch,
+        snap_to_pixels,
         wheel_movement,
     },
     touch_drag::use_touch_drag,
@@ -197,6 +199,7 @@ pub struct VirtualScrollView<D, B> {
     drag_scrolling: bool,
     snap_to_end: bool,
     scrollbar: ElementCallback<ScrollBarContext>,
+    leading_space: f32,
     key: DiffKey,
 }
 
@@ -236,6 +239,7 @@ impl<D: PartialEq, B> PartialEq for VirtualScrollView<D, B> {
             && self.invert_scroll_wheel == other.invert_scroll_wheel
             && self.snap_to_end == other.snap_to_end
             && self.scrollbar == other.scrollbar
+            && self.leading_space == other.leading_space
     }
 }
 
@@ -263,6 +267,7 @@ impl<E: IntoElement, B: Fn(VirtualItem, &()) -> E> VirtualScrollView<(), B> {
             drag_scrolling: true,
             snap_to_end: false,
             scrollbar: ScrollBar::default_renderer(),
+            leading_space: 0.,
             key: DiffKey::None,
         }
     }
@@ -290,6 +295,7 @@ impl<E: IntoElement, B: Fn(VirtualItem, &()) -> E> VirtualScrollView<(), B> {
             drag_scrolling: true,
             snap_to_end: false,
             scrollbar: ScrollBar::default_renderer(),
+            leading_space: 0.,
             key: DiffKey::None,
         }
     }
@@ -340,6 +346,7 @@ impl<D, E: IntoElement, B: Fn(VirtualItem, &D) -> E> VirtualScrollView<D, B> {
             drag_scrolling: true,
             snap_to_end: false,
             scrollbar: ScrollBar::default_renderer(),
+            leading_space: 0.,
             key: DiffKey::None,
         }
     }
@@ -372,6 +379,7 @@ impl<D, E: IntoElement, B: Fn(VirtualItem, &D) -> E> VirtualScrollView<D, B> {
             drag_scrolling: true,
             snap_to_end: false,
             scrollbar: ScrollBar::default_renderer(),
+            leading_space: 0.,
             key: DiffKey::None,
         }
     }
@@ -419,6 +427,13 @@ impl<D, E: IntoElement, B: Fn(VirtualItem, &D) -> E> VirtualScrollView<D, B> {
     /// Toggles scrolling by dragging the content, useful mainly for touch input.
     pub fn drag_scrolling(mut self, drag_scrolling: bool) -> Self {
         self.drag_scrolling = drag_scrolling;
+        self
+    }
+
+    /// Empty space before the first item, along the scroll axis. Scrolls with
+    /// the items, e.g. to leave room for a header overlaid on top of the list.
+    pub fn leading_space(mut self, leading_space: f32) -> Self {
+        self.leading_space = leading_space;
         self
     }
 
@@ -496,11 +511,15 @@ impl<D: PartialEq + 'static, E: IntoElement, B: Fn(VirtualItem, &D) -> E + 'stat
             .scroll_controller
             .unwrap_or_else(|| use_scroll_controller(ScrollConfig::default));
         let mut touch_drag = use_touch_drag(a11y_id);
+        // The touch landed on a running fling: it stops it, and isn't a tap.
+        let mut caught_fling = use_state(|| false);
         let follows_scroll_controller = self.follows_scroll_controller;
+        // From the start, whatever the anchor. Not following, a pending end stays one.
         let target = if follows_scroll_controller {
             *scroll_controller.position().read()
         } else {
-            scroll_controller.target()
+            let target = scroll_controller.target();
+            ScrollPoint::new(target.x, scroll_controller.as_offset_from_start(target.y))
         };
         let layout = &self.layout.layout;
         let direction = layout.direction;
@@ -530,19 +549,24 @@ impl<D: PartialEq + 'static, E: IntoElement, B: Fn(VirtualItem, &D) -> E + 'stat
         let (inner_width, inner_height) = match direction {
             Direction::Vertical => (
                 measured_size.inner_sizes.width.into(),
-                self.item_size
-                    .total_size(viewport_height, target.y, self.length),
+                self.leading_space as f64
+                    + self
+                        .item_size
+                        .total_size(viewport_height, target.y, self.length),
             ),
             Direction::Horizontal => (
-                self.item_size
-                    .total_size(viewport_width, target.x, self.length),
+                self.leading_space as f64
+                    + self
+                        .item_size
+                        .total_size(viewport_width, target.x, self.length),
                 measured_size.inner_sizes.height.into(),
             ),
         };
         let content_size = ScrollSize::new(inner_width, inner_height);
 
         if has_layout && !follows_scroll_controller {
-            scroll_controller.apply_layout_at(content_size, viewport_size, target);
+            let stored = ScrollPoint::new(target.x, scroll_controller.as_stored_offset(target.y));
+            scroll_controller.apply_layout_at(content_size, viewport_size, stored);
         }
 
         let corrected_scrolled_x =
@@ -551,8 +575,11 @@ impl<D: PartialEq + 'static, E: IntoElement, B: Fn(VirtualItem, &D) -> E + 'stat
         let corrected_scrolled_y =
             get_corrected_scroll_position(inner_height, viewport_height, target.y);
 
-        let smooth_position = scroll_controller
-            .animated_position(ScrollPoint::new(corrected_scrolled_x, corrected_scrolled_y));
+        let smooth_position = snap_to_pixels(
+            scroll_controller
+                .animated_position(ScrollPoint::new(corrected_scrolled_x, corrected_scrolled_y)),
+            *Platform::get().current_window().scale_factor.read(),
+        );
         let rendered_position = ScrollPoint::new(
             if snapped_to_end && direction == Direction::Horizontal {
                 corrected_scrolled_x
@@ -583,6 +610,14 @@ impl<D: PartialEq + 'static, E: IntoElement, B: Fn(VirtualItem, &D) -> E + 'stat
         let invert_scroll_wheel = self.invert_scroll_wheel;
 
         let on_capture_global_pointer_up = move |e: Event<PointerEventData>| {
+            if matches!(e.data(), PointerEventData::Touch(_)) {
+                scroll_controller.end_touch();
+            }
+            if *caught_fling.peek() {
+                caught_fling.set(false);
+                e.prevent_default();
+            }
+
             if clicking_scrollbar.read().is_some() {
                 e.prevent_default();
                 clicking_scrollbar.set_if_modified(None);
@@ -591,9 +626,10 @@ impl<D: PartialEq + 'static, E: IntoElement, B: Fn(VirtualItem, &D) -> E + 'stat
             if let PointerEventData::Touch(touch) = e.data()
                 && touch_drag.release(touch.finger_id)
                 && drag_scrolling
+                && !scroll_controller.touch_released()
             {
                 e.prevent_default();
-                scroll_controller.release_drag(rendered_position, content_size, viewport_size);
+                scroll_controller.release_drag(content_size, viewport_size);
             }
         };
 
@@ -614,11 +650,9 @@ impl<D: PartialEq + 'static, E: IntoElement, B: Fn(VirtualItem, &D) -> E + 'stat
             if !animate {
                 scroll_controller.stop();
             }
-            let position = if animate || follows_scroll_controller {
-                *scroll_controller.position().read()
-            } else {
-                rendered_position
-            };
+            // The controller's position either way: several pixel-wheel
+            // events of one frame must add up (see `current_position`).
+            let position = scroll_controller.current_position();
             let local_bounds = (content_size, viewport_size);
             let (content, viewport) = if follows_scroll_controller {
                 scroll_controller.bounds.read().unwrap_or(local_bounds)
@@ -645,8 +679,7 @@ impl<D: PartialEq + 'static, E: IntoElement, B: Fn(VirtualItem, &D) -> E + 'stat
                 && ((x_movement != 0. && scroll_position_x != position.x)
                     || (y_movement != 0. && scroll_position_y != position.y))
             {
-                let position =
-                    scroll_controller.animated_position(*scroll_controller.position().read());
+                let position = scroll_controller.animated_stored_position();
                 scroll_controller.animate_from(position);
             }
             let changed_y = y_movement != 0. && scroll_controller.scroll_to_y(scroll_position_y);
@@ -664,12 +697,11 @@ impl<D: PartialEq + 'static, E: IntoElement, B: Fn(VirtualItem, &D) -> E + 'stat
         let viewport_area = measured_size.area;
         let on_capture_global_pointer_move = move |e: Event<PointerEventData>| {
             if drag_scrolling
+                && !scroll_controller.touch_released()
                 && let PointerEventData::Touch(touch) = e.data()
                 && let Some(delta) = touch_drag.movement(touch.finger_id, touch.global_location)
             {
-                scroll_controller.drag(delta);
-                scroll_controller.scroll_to_y(rendered_position.y + delta.y);
-                scroll_controller.scroll_to_x(rendered_position.x + delta.x);
+                scroll_controller.drag_content(delta, direction);
 
                 e.prevent_default();
                 timeout.reset();
@@ -746,9 +778,15 @@ impl<D: PartialEq + 'static, E: IntoElement, B: Fn(VirtualItem, &D) -> E + 'stat
             (viewport_width, rendered_position.x)
         };
 
-        let (render_range, item_offset) =
-            self.item_size
-                .visible_range(viewport_extent, scroll_position, self.length);
+        // Items start after the leading space: look them up as if scrolled
+        // that much less, then push them down by whatever of it is still shown.
+        let leading_space = self.leading_space as f64;
+        let (render_range, item_offset) = self.item_size.visible_range(
+            viewport_extent,
+            scroll_position - leading_space,
+            self.length,
+        );
+        let item_offset = item_offset + (leading_space - scroll_position).max(0.) as f32;
 
         let children = render_range
             .map(|index| {
@@ -779,9 +817,20 @@ impl<D: PartialEq + 'static, E: IntoElement, B: Fn(VirtualItem, &D) -> E + 'stat
                     (viewport_width, viewport_height).into(),
                 )
             {
+                caught_fling.set(scroll_controller.is_animating());
                 scroll_controller.begin_drag();
             }
         };
+
+        let overscroll = *scroll_controller.overscroll.read();
+        let stretch = overscroll_stretch(
+            overscroll,
+            match direction {
+                Direction::Vertical => viewport_height,
+                Direction::Horizontal => viewport_width,
+            },
+            direction,
+        );
 
         let on_touch_cancel = move |e: Event<TouchEventData>| touch_drag.cancel(e.finger_id);
 
@@ -810,6 +859,10 @@ impl<D: PartialEq + 'static, E: IntoElement, B: Fn(VirtualItem, &D) -> E + 'stat
                 node.set_scroll_y(rendered_position.y)
             })
             .scrollable(true)
+            .map(
+                stretch.is_some().then_some(Overflow::Clip),
+                |el, overflow| el.overflow(overflow),
+            )
             .on_wheel(on_wheel)
             .on_capture_global_pointer_up(on_capture_global_pointer_up)
             .on_mouse_move(on_mouse_move)
@@ -824,6 +877,9 @@ impl<D: PartialEq + 'static, E: IntoElement, B: Fn(VirtualItem, &D) -> E + 'stat
                     .width(container_width)
                     .height(container_height)
                     .horizontal()
+                    .map(stretch, |el, (scale, origin)| {
+                        el.scale(scale).transform_origin(origin)
+                    })
                     .child(
                         rect()
                             .direction(direction)

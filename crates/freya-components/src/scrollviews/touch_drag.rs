@@ -7,7 +7,8 @@ use crate::scrollviews::{
     ScrollVector,
 };
 
-/// Touch movement in logical pixels allowed on either axis before a drag starts.
+/// Touch movement in logical pixels allowed on either axis before a drag picks its owner, like
+/// Android's touch slop. Below it taps wobbling by a few pixels still reach the children.
 const DRAG_THRESHOLD: f64 = 8.0;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -25,6 +26,11 @@ struct Gesture {
     // Inner scroll views come first.
     candidates: Vec<Candidate>,
     owner: Option<AccessibilityId>,
+    /// Past the slop: `owner` is final, `None` leaving the drag to the
+    /// children. Decided once, so a swipe on a list row that drifts
+    /// vertically stays the row's: claiming it later would cancel the
+    /// row's remaining `touchmove`/`touchend` and leave it half-swiped.
+    decided: bool,
 }
 
 impl Gesture {
@@ -32,16 +38,11 @@ impl Gesture {
         self.candidates.iter().any(|candidate| candidate.id == id)
     }
 
-    // Try views with room in the drag direction before falling back to either axis.
+    // A view scrolling along the drag's main axis, preferring one with room in
+    // the drag direction. Drags across every view's axis are the children's.
     fn owner_at(&self, coords: CursorPoint) -> Option<AccessibilityId> {
         let delta = self.origin - coords;
         let distance = delta.abs();
-        let moved_x = distance.x > DRAG_THRESHOLD;
-        let moved_y = distance.y > DRAG_THRESHOLD;
-        if !moved_x && !moved_y {
-            return None;
-        }
-
         let mostly_vertical = distance.y >= distance.x;
         let towards_end = if mostly_vertical {
             delta.y > 0.0
@@ -60,20 +61,11 @@ impl Gesture {
             let room = candidate.to_start + candidate.to_end;
             (if mostly_vertical { room.y } else { room.x }) >= 1.0
         };
-        let across = |candidate: &&Candidate| {
-            let room = candidate.to_start + candidate.to_end;
-            if mostly_vertical {
-                room.x >= 1.0 && moved_x
-            } else {
-                room.y >= 1.0 && moved_y
-            }
-        };
 
         self.candidates
             .iter()
             .find(towards)
             .or_else(|| self.candidates.iter().find(along))
-            .or_else(|| self.candidates.iter().find(across))
             .map(|candidate| candidate.id)
     }
 }
@@ -136,12 +128,13 @@ impl TouchDrag {
         {
             return false;
         }
-        let joined = current.filter(|gesture| gesture.owner.is_none() && gesture.origin == origin);
+        let joined = current.filter(|gesture| !gesture.decided && gesture.origin == origin);
         let mut gesture = joined.unwrap_or(Gesture {
             origin,
             finger: finger_id,
             candidates: Vec::new(),
             owner: None,
+            decided: false,
         });
         if !gesture.includes(self.id) {
             let room = content - viewport;
@@ -163,14 +156,15 @@ impl TouchDrag {
             let gesture = gesture
                 .as_mut()
                 .filter(|gesture| gesture.finger == finger_id && gesture.includes(self.id))?;
-            let owner = match gesture.owner {
-                Some(owner) => owner,
-                None => {
-                    let owner = gesture.owner_at(coords)?;
-                    gesture.owner = Some(owner);
-                    owner
+            if !gesture.decided {
+                let distance = (gesture.origin - coords).abs();
+                if distance.x.max(distance.y) <= DRAG_THRESHOLD {
+                    return None;
                 }
-            };
+                gesture.decided = true;
+                gesture.owner = gesture.owner_at(coords);
+            }
+            let owner = gesture.owner?;
             (gesture.origin, owner)
         };
         if owner != self.id {

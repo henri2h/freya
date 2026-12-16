@@ -14,6 +14,7 @@ use crate::link::LinkThemePreference;
 use crate::titlebar::TitlebarButtonThemePreference;
 use crate::{
     accordion::AccordionThemePreference,
+    bottom_sheet::BottomSheetThemePreference,
     button::{
         ButtonColorsThemePreference,
         ButtonLayoutThemePreference,
@@ -84,6 +85,7 @@ use crate::{
     },
     tile::TileThemePreference,
     tooltip::TooltipThemePreference,
+    touch_edit::EditMenuThemePreference,
     typography::{
         TextRole,
         TypographyScale,
@@ -657,6 +659,26 @@ fn register_base_component_themes(theme: &mut Theme) {
             max_height: Preference::Specific(Size::window_percent(90.)),
             padding: PaddingRole::STANDARD.into(),
             spacing: Preference::Specific(4.),
+        },
+    );
+    theme.set_theme(
+        "edit_menu",
+        EditMenuThemePreference {
+            background: Preference::Reference(ColorRole::SurfaceSecondary.key()),
+            color: Preference::Reference(ColorRole::TextPrimary.key()),
+            shadow: Preference::Reference(ColorRole::Shadow.key()),
+        },
+    );
+    theme.set_theme(
+        "bottom_sheet",
+        BottomSheetThemePreference {
+            background: Preference::Reference(ColorRole::Background.key()),
+            color: Preference::Reference(ColorRole::TextPrimary.key()),
+            backdrop: Preference::Reference(ColorRole::Overlay.key()),
+            handle_color: Preference::Reference(ColorRole::Border.key()),
+            shadow: Preference::Reference(ColorRole::Shadow.key()),
+            corner_radius: Preference::Specific(CornerRadius::new(16., 16., 0., 0.)),
+            padding: Preference::Specific(Gaps::new(8., 0., 24., 0.)),
         },
     );
     theme.set_theme(
